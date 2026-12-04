@@ -1,9 +1,9 @@
 ---
 name: Soundthing Maintenance
 type: maintenance
-version: 0.1.1
+version: 0.2.0
 status: current
-project_version: 0.5.0
+project_version: 0.5.1
 design_document: ../Design-v0.1.0.md
 build_specification: ../build-spec.md
 workflow: https://github.com/KRMRGold/Meta-Modules/blob/main/workflows/Development-State-Machine-Workflow.md
@@ -25,24 +25,22 @@ The code and user-confirmed decisions establish what currently exists and what t
 | Item | Current state |
 |---|---|
 | Repository branch | `main` |
-| Source snapshot inspected | `3e4e58207ea5c5f052a6beee45d915aaf6e4b8df` (subsequent commits in this audit changed documentation only) |
+| M1 base commit | `ea55f05` |
 | Maintenance audit commit | `d09837d8c8077cb12c1ce4a6a7bf6956f546553b` |
-| App/package version | `0.5.0` |
+| App/package candidate | `0.5.1` |
 | Last accepted baseline | `0.3.0` |
 | Sampler candidate | `0.4.1` — implemented; user reported it works better; full acceptance verification is not recorded |
 | Canvas candidate | `0.5.0` — implemented; user reports the interaction is pretty good; full acceptance verification is not recorded |
 | Project archive format | `soundthing-project`, integer version `1` |
-| Current automated checks | TypeScript check and Vite production build |
-| Behavioral automated tests | None currently present |
+| Current automated checks | TypeScript, Vitest, Vite production build and Playwright |
+| Behavioral test evidence | See [the latest test record](TEST_RECORD.md) |
 | CI at inspected source snapshot | PASS — workflow run [#53](https://github.com/KRMRGold/soundThing/actions/runs/43149491451), exact commit `3e4e582` |
 | CI for maintenance audit | PASS — workflow run [#54](https://github.com/KRMRGold/soundThing/actions/runs/43149850894), exact documentation commit `d09837d` |
 | Browser/runtime acceptance | User-run checks for 0.3.0; candidates 0.4.1 and 0.5.0 still need their documented acceptance checks |
 
 The accepted `0.3.0` baseline has recorded successful CI typecheck/build and user-run checks for playback, simultaneous sound things, independent settings, local workspace persistence, portable project save/open, separate Chrome-profile import, managed audio after moving the original file, and shared-source duplicates. The evidence is summarized in the design document.
 
-The current CI PASS proves only that `npm install` and `npm run build` succeeded for the inspected commit. It does not prove sampler audio quality, canvas interaction, project recovery, or other behavioral acceptance criteria.
-
-Do not describe 0.4.1 or 0.5.0 as fully accepted until their required checks have passed or the user explicitly accepts documented blocked checks.
+The earlier CI runs exercised installation and the production build. Sampler and canvas acceptance are still open.
 
 ## Repository map
 
@@ -54,6 +52,7 @@ The inspected default-branch tree contains these project files:
 | `src/App.tsx` | Main UI, React Flow canvas, sound-thing node component, React node state, import/export orchestration, playback callbacks and conversion between UI nodes and persisted sound things |
 | `src/components/SamplerWaveform.tsx` | Waveform drawing and pointer interaction for selecting a sample region and moving its start/end boundaries |
 | `src/audio/engine.ts` | Tone.js audio engine: decoded buffer registry, per-sound-thing players, playback, pause/resume position, stop, settings updates and disposal |
+| `src/audio/testHooks.ts` | Opt-in development hook for master-signal analysis, engine snapshots and offline rendering |
 | `src/storage/workspace.ts` | IndexedDB database, audio-source records, workspace records, persisted sound-thing shape and normalization |
 | `src/storage/projectFile.ts` | ZIP-based `.soundthing` archive creation, manifest validation, audio asset extraction and project format version check |
 | `src/styles.css` | Application, sound-thing, waveform and React Flow styling |
@@ -61,13 +60,14 @@ The inspected default-branch tree contains these project files:
 | `vite.config.ts` | Vite and React build configuration |
 | `tsconfig.json` | TypeScript compiler configuration |
 | `package.json` / `package-lock.json` | App version, scripts, dependencies, runtime requirements and locked dependency tree |
-| `.github/workflows/build.yml` | CI install and production build |
+| `tests/`, `playwright.config.ts` | Unit and browser tests, deterministic audio generators and the 0.3.0 export fixture |
+| `.github/workflows/build.yml` | CI locked install, typecheck, unit tests, production build and Chromium tests |
 | `README.md` | User-facing project overview, local run instructions and documentation links |
 | `Design-v0.1.0.md` | Product design and development path |
 | `build-spec.md` | Detailed implementation roadmap and acceptance tests |
 | `docs/MAINTENANCE.md` | This living maintenance document |
 
-There is currently no `docs/TEST_RECORD.md`, `docs/decisions.md`, test directory, golden project fixture, Vitest setup, Playwright setup or dedicated test-hook module. The build spec proposes some of these for M1; they must not be described as existing.
+The [test record](TEST_RECORD.md) records the M1 results and golden fixture provenance. The planned decisions log is still pending.
 
 ### Current architecture (as implemented)
 
@@ -96,7 +96,7 @@ No additional runtime or test framework should be introduced without a concrete 
 - Import audio through the file picker or by dropping audio onto the canvas.
 - Supported extensions in the import filter include WAV, MP3, OGG/OGA, FLAC, M4A, AAC and AIFF. Actual decoding depends on browser codec support.
 - **Unverified source observation:** the multi-file import position offset uses the node count captured before the import loop, so importing several files in one batch may place them at overlapping positions. Confirm in the browser before deciding whether to fix.
-- Each import creates a managed audio-source record with a generated ID, original file name/type/size/blob, decoded duration and waveform peak data.
+- Each import creates a managed audio-source record with a generated ID, original file name and type, copied audio bytes, decoded duration and waveform peaks. As of 0.5.1, decoding and persistence both use a materialized blob so reopening or exporting the sound thing can survive moving the original. Older path-backed records may require the original files to be restored to their prior locations.
 - A sound thing references a source and has its own canvas position and playback settings.
 - Duplicating a sound thing creates a new sound-thing ID while reusing the same source ID; the duplicate starts with default rate/level/loop settings, independent of the original.
 - Playback supports Play, Pause, Resume, Stop, One-Shot and Loop, plus playback rate and level.
@@ -204,33 +204,23 @@ Available scripts:
 npm install
 npm run dev
 npm run typecheck
+npm test
 npm run build
 npm run preview
+npx playwright install chromium
+npm run test:e2e
 ```
 
 `npm run build` runs `npm run typecheck` followed by `vite build`.
 
-The current GitHub Actions workflow runs on pushes and pull requests targeting `main` and executes:
+The updated GitHub Actions workflow targets pushes and pull requests on `main`. It uses Node 24 and runs `npm ci`, typecheck, Vitest, the production build and Playwright Chromium. The browser suite checks the built assets, so build before running it.
 
-1. Checkout
-2. Print Node/npm versions
-3. `npm install`
-4. `npm run build`
+### Test infrastructure
 
-The latest inspected source snapshot `3e4e582` has a successful CI run: [Build #53](https://github.com/KRMRGold/soundThing/actions/runs/43149491451). This is a PASS for the workflow's current typecheck/build commands only.
-
-There are currently no test, test:unit or test:e2e scripts, no Vitest/Playwright dependencies, no generated audio fixtures, no golden `0.3.0` project fixture, and no dev-only `window.__soundthingTest` hooks. The proposed CI command in the build spec (`npm ci`, typecheck, unit tests, build and E2E tests) is a target, not the current pipeline.
-
-### Test strategy proposed by the build spec (not implemented)
-
-- **Vitest:** pure sampler math, manifest validation/migrations, source reference counting, MIDI parsing and graph model.
-- **Playwright/Chromium:** real app flows including import, canvas gestures, persistence, project round trips and browser-side engine checks.
-- **Deterministic audio fixtures:** generated three-tone WAV for identifying which sample region plays, plus click-track WAVs for slicing and tempo tests.
-- **Development-only test hooks:** optional analyser, dominant-frequency and RMS helpers, engine inspection and offline rendering behind `VITE_TEST_HOOKS=1`; production output must exclude the hooks.
-- **Golden project fixtures:** a real accepted 0.3.0 project, then a 0.4.1 fixture after acceptance; future format changes must preserve opening through migrations.
-- **Human checks:** listening for clicks/buzzing and time-stretch quality, real mouse feel, physical MIDI devices/hot-unplug, and clean-machine/cross-browser/cross-device checks.
-
-Do not implement test hooks or fixtures by exposing production internals. Verify the test-only build boundary.
+- Vitest checks WAV generation and the archive read/write contract. Playwright exercises signal analysis, transport, simultaneous playback, disk-file retention, IndexedDB restoration and portable archives in fresh browser storage.
+- The fixture generators create segmented tones and impulses. The golden archive was exported through the accepted 0.3.0 application using synthetic audio.
+- The analyser, engine snapshots and offline render helper are available to the browser suite through `window.__soundthingTest`. Vite loads the hook only in development when `VITE_TEST_HOOKS=1`. The production bundle test also runs after a build with the flag set.
+- The sampler and canvas acceptance inventories below cover the remaining automated and human checks.
 
 ### Verification evidence labels
 
@@ -248,7 +238,7 @@ A source inspection, test plan, successful build, or test file existing is not b
 
 ## Development workflow and documentation
 
-Soundthing initially adopted the [Development State Machine Workflow](https://github.com/KRMRGold/Meta-Modules/blob/main/workflows/Development-State-Machine-Workflow.md) at internal version **1.6.0**. This is adoption provenance, not a permanent pin; the current canonical workflow is **1.6.1** and is followed by default.
+Soundthing initially adopted the [Development State Machine Workflow](https://github.com/KRMRGold/Meta-Modules/blob/main/workflows/Development-State-Machine-Workflow.md) at internal version **1.6.0** and follows the current canonical workflow.
 
 The project design also records these applicable Meta-Modules: PAFC, Intent & Clarity, Discovery & Exploration, Capability & Agency, Testing & Verification, and Tool Use and Consent Boundaries.
 
@@ -268,7 +258,7 @@ Use the workflow proportionately:
 | `Design-v0.1.0.md` | Product vision, principles, scope, product decisions and open design questions | Exists; v0.1.4 |
 | `build-spec.md` | Detailed milestone plan, architecture contracts, test plan, risks, non-goals and milestone acceptance criteria | Exists; v0.1.0 |
 | `docs/MAINTENANCE.md` | Current implementation map, accepted/candidate state, persistence, evidence, known risks and next work | This file |
-| `docs/TEST_RECORD.md` | Latest exact-candidate test run with PASS/FAIL/BLOCKED/NOT RUN, commands and evidence | Proposed by build spec; not created |
+| `docs/TEST_RECORD.md` | Latest candidate test run with commands and evidence | Exists |
 | `docs/decisions.md` | Evidence-backed records for significant technical spikes and deviations | Proposed by build spec; not created |
 | Milestone document | Reconciled reconstruction-quality specification for a declared complete milestone | Create only when the user declares the app complete to the desired scope |
 
@@ -280,7 +270,7 @@ The build spec maps its milestones to the design document's stages. The sequence
 
 | Milestone | Purpose | Current state / gate |
 |---|---|---|
-| M1 | Baseline, code map, candidate/tag inventory, automated test harness, deterministic fixtures, golden 0.3.0 project and CI expansion | Code map started here; tag inventory and test infrastructure remain pending. No behavior change intended. |
+| M1 | Baseline, code map, candidate/tag inventory, automated test harness, deterministic fixtures, golden 0.3.0 project and CI expansion | Harness implemented. The Chrome regression exposed a managed audio bug in 0.5.0, fixed in candidate 0.5.1. Hosted CI and tags remain pending. |
 | M2 | Verify and accept sampler candidate 0.4.1 | Candidate implemented; run the 11 design checks, automate boundary/playback/persistence/regression checks, and perform human audio-quality checks. |
 | M3 | Verify and accept canvas candidate 0.5.0 | Candidate implemented; run the seven canvas checks, automate gesture/control checks, and confirm real-mouse feel. |
 | M4 | Source retention, deduplication, storage safety and recoverable project opening | Planned. Requires user confirmation before changing the design's fresh-internal-ID-on-import behavior. |
@@ -294,13 +284,9 @@ The build spec maps its milestones to the design document's stages. The sequence
 
 ### M1 baseline and test-harness tasks
 
-- Confirm the code map and persisted-field ownership in this document.
-- Inspect Git tags before creating any; the build spec calls for tags for the 0.3.0 accepted baseline and 0.4.1/0.5.0 candidates if they are missing. The tag inventory has not yet been verified.
-- Add the smallest suitable Vitest and Playwright setup, deterministic audio fixtures and dev-only test hooks.
-- Obtain a real 0.3.0 project fixture from the accepted build; do not fabricate a golden fixture from current code.
-- Verify test hooks are absent from production output.
-- Extract pure `planPlayback` / `playheadAt` logic only if it can be done without behavior changes; otherwise make that the first sampler refactor after the test foundation.
-- Expand CI only after the local test commands are stable and deterministic.
+- The baseline and candidate commits are present locally. `git tag --list` returned no tags. The tag operation requires explicit authorization under the current workflow.
+- The CI configuration is ready for the next authorized repository update. Verify its jobs against the exact 0.5.1 revision when that run is available.
+- Extract pure `planPlayback` and `playheadAt` in M2 after the sampler timing tests pin the existing behavior.
 
 ### Candidate acceptance inventories
 

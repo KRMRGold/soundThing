@@ -2,7 +2,7 @@
 
 An instrument-centered music-making environment built around a spatial canvas of independently playable sound things.
 
-**Current state:** prototype candidate 0.5.0 — sampler loop simplification plus canvas selection and navigation controls. Build and browser verification are pending.
+**Current state:** prototype candidate 0.5.1 fixes portable saves after the original imported audio file is moved or renamed. The full sampler and canvas acceptance checks are pending.
 
 ## Run locally
 
@@ -19,7 +19,10 @@ Open the local URL printed by Vite.
 
 ```bash
 npm run typecheck
+npm test
 npm run build
+npx playwright install chromium
+npm run test:e2e
 ```
 
 ## First prototype
@@ -39,6 +42,8 @@ npm run build
 A `.soundthing` file is a ZIP-based project archive containing a versioned JSON manifest, the workspace layout and sound-thing sampler settings, and the audio assets used by the project. It is self-contained: moving the project file to another device does not require the original audio files or the browser's existing database.
 
 Saving also keeps a local IndexedDB copy so the project can be restored when reopening the app in the same browser profile and site origin. Opening a project imports its audio assets into browser storage and replaces the currently displayed workspace. Existing unreferenced audio records may remain in local storage for now.
+
+If an older workspace becomes unreadable after moving imported audio, first return those files to their original paths. New imports in 0.5.1 make a separate copy at import time.
 
 The browser copy is not a backup by itself: clearing site data or browser storage eviction can remove it. Keep the downloaded `.soundthing` file somewhere safe.
 

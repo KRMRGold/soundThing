@@ -279,13 +279,15 @@ function Canvas() {
     for (const file of audioFiles) {
       try {
         const sourceId = crypto.randomUUID();
-        const decoded = await registerAudioSource(sourceId, file);
+        // A picker File can still point at the original path after it is stored in IndexedDB.
+        const blob = new Blob([await file.arrayBuffer()], { type: file.type });
+        const decoded = await registerAudioSource(sourceId, blob);
         const source: AudioSourceRecord = {
           id: sourceId,
           name: file.name,
           mimeType: file.type,
-          size: file.size,
-          blob: file,
+          size: blob.size,
+          blob,
           ...decoded,
         };
         await storeAudioSource(source);
@@ -421,7 +423,7 @@ function Canvas() {
       <header className="topbar">
         <div className="brand">
           <span className="brand-symbol">s</span>
-          <div><strong>soundThing</strong><small>playable canvas · prototype 0.5.0</small></div>
+          <div><strong>soundThing</strong><small>playable canvas · prototype 0.5.1</small></div>
         </div>
         <div className="toolbar">
           <button className="toolbar-button" onClick={() => projectInput.current?.click()}>Open project</button>

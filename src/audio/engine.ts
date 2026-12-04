@@ -228,3 +228,15 @@ export function disposeAudioEngine(): void {
   buffers.clear();
   pausedOffsets.clear();
 }
+
+export function inspectAudioEngine() {
+  return {
+    sources: [...buffers.keys()],
+    playing: [...players].map(([id, active]) => ({
+      id,
+      position: currentPosition(active),
+      settings: { ...active.settings },
+    })),
+    paused: [...pausedOffsets].map(([id, position]) => ({ id, position })),
+  };
+}

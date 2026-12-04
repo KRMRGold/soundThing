@@ -6,6 +6,8 @@ dist/
 dist-ssr/
 .vite/
 coverage/
+test-results/
+playwright-report/
 
 # Local environment files (keep the shareable example)
 .env*
