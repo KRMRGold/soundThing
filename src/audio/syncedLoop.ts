@@ -1,0 +1,84 @@
+import { prepareLoopBuffer, type LoopBuffer } from "./loopBuffer";
+import { beatOffset, type SampleTempo, type TempoClock } from "./tempo";
+
+type Region = { sampleStart: number; sampleEnd: number; volumeDb: number };
+
+export class SyncedLoop {
+  readonly output: GainNode;
+  readonly startedAt: number;
+  readonly startBeat: number;
+  readonly fadeIn: number;
+  private readonly phaseBeats: number;
+  readonly audio: AudioBuffer;
+  readonly repaired?: LoopBuffer;
+  readonly tempo: SampleTempo;
+  readonly region: Region;
+  private readonly source: AudioBufferSourceNode;
+  private readonly clock: TempoClock;
+  private readonly context: BaseAudioContext;
+
+  constructor(context: BaseAudioContext, audio: AudioBuffer, region: Region, tempo: SampleTempo, clock: TempoClock,
+      earliest: number, repaired = prepareLoopBuffer(audio, region.sampleStart, region.sampleEnd) ?? null,
+    scheduled?: { time: number; beat: number; position?: number; fadeIn?: number }) {
+    this.context = context;
+    this.audio = audio;
+    this.region = region;
+    this.tempo = tempo;
+    this.clock = clock;
+    this.repaired = repaired ?? undefined;
+    const { time, beat } = scheduled ?? clock.launch(earliest, tempo.quantize);
+    this.startedAt = time;
+    this.startBeat = beat;
+    this.fadeIn = scheduled?.fadeIn ?? 0;
+    const phaseAtLaunch = beatOffset(beat, tempo.originalBpm, region.sampleEnd - region.sampleStart);
+    this.phaseBeats = scheduled?.position === undefined ? 0
+      : ((scheduled.position - region.sampleStart) - phaseAtLaunch) * tempo.originalBpm / 60;
+    const offset = repaired?.sourceOffset ?? 0;
+    this.source = context.createBufferSource();
+    this.source.buffer = repaired?.audio ?? audio;
+    this.source.loop = true;
+    this.source.loopStart = region.sampleStart - offset;
+    this.source.loopEnd = region.sampleEnd - offset;
+    this.source.playbackRate.value = clock.bpm / tempo.originalBpm;
+    this.output = context.createGain();
+    this.setVolume(region.volumeDb);
+    this.source.connect(this.output);
+    if (this.fadeIn > 0) {
+      this.output.gain.setValueAtTime(0, time);
+      this.output.gain.linearRampToValueAtTime(10 ** (region.volumeDb / 20), time + this.fadeIn);
+    }
+    this.source.start(time, (scheduled?.position ?? region.sampleStart + phaseAtLaunch) - offset);
+  }
+
+  get playbackRate() { return this.clock.bpm / this.tempo.originalBpm; }
+
+  getPosition(time = this.context.currentTime) {
+    return this.region.sampleStart + beatOffset(this.clock.beatAt(Math.max(time, this.startedAt)) + this.phaseBeats,
+      this.tempo.originalBpm, this.region.sampleEnd - this.region.sampleStart);
+  }
+
+  updateRate(time: number) { this.source.playbackRate.setValueAtTime(this.playbackRate, time); }
+
+  setVolume(volumeDb: number) {
+    this.region.volumeDb = volumeDb;
+    this.output.gain.value = 10 ** (volumeDb / 20);
+  }
+
+  fadeOut(time: number, duration: number) {
+    const gain = this.output.gain;
+    gain.cancelScheduledValues(time);
+    gain.setValueAtTime(10 ** (this.region.volumeDb / 20), time);
+    gain.linearRampToValueAtTime(0, time + duration);
+    this.source.onended = () => {
+      this.source.disconnect();
+      this.output.disconnect();
+    };
+    this.source.stop(time + duration);
+  }
+
+  dispose() {
+    this.source.stop();
+    this.source.disconnect();
+    this.output.disconnect();
+  }
+}

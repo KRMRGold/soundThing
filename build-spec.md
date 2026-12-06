@@ -42,7 +42,7 @@ Where this spec and the design doc disagree, this spec wins for the next milesto
 
 **Automated test coverage recorded in the design doc is only the TypeScript check and the production build.** Every behavioral check so far was run by hand. Closing that gap is the first job (M1), because every later milestone depends on it.
 
-Design stages 3 to 8 (instruments and MIDI, tempo sync, slicing and drum racks, effects and routing, automation and LFOs, recording and recovery) are not started.
+Prototype 0.10.0 implements Stage 3 instruments and MIDI. Prototype 0.12.0 implements Stage 4 master tempo and repitch sync. Prototype 0.13.0 implements Stage 5 slicing and drum racks. Stages 6 to 8 remain planned.
 
 ---
 
@@ -198,6 +198,10 @@ Run the design doc's 11 acceptance checks and automate what can be automated. Fi
 - Human: (3) and (4) "no buzzing" by ear; one session of normal use.
 - Gate: all pass or are BLOCKED and accepted, then tag the accepted version.
 
+#### Sampler waveform playhead
+
+After the 0.5.2 sampler acceptance checks, add a per-sound playhead to the existing waveform before M3. Read the position from the audio engine. The line starts at the selected start, follows the playback rate, wraps at the selected end in Loop mode and holds its position on Pause. It resumes from that position and disappears on Stop or when One-Shot finishes. Verify that two sounds can show independent playheads and that the line leaves the waveform handles usable.
+
 ### M3: Verify and accept candidate 0.5.0 (canvas interaction)
 
 Run the 7 design checks and automate them in Playwright.
@@ -207,9 +211,9 @@ Run the 7 design checks and automate them in Playwright.
 
 ### M4: Source retention, dedupe and storage safety
 
-Fixes real storage growth and data-loss risks found in the design doc (fresh source IDs on every project open leave unreferenced blobs; opening a project replaces the workspace; browser storage can be evicted). **Changes the design doc's "fresh internal IDs on import" decision, so confirm with the user before starting.**
+Addresses storage growth from repeat imports, workspace replacement, and browser storage eviction. On December 4, 2026 the user confirmed reuse of byte-identical audio while keeping existing source IDs and independent sound-card settings.
 - Compute `contentHash` (SHA-256) on import. When a project is opened or a file is imported and a source with the same hash already exists, **reuse that source and remap references** instead of storing a second copy. Keep source IDs opaque and unchanged for existing data (backfill hashes on first load).
-- Reference counting and cleanup: a source is deleted only when no sound thing references it **and** no active operation uses it; cleanup runs on explicit save and never during playback. Removing one sound thing never affects another that shares the source.
+- Reference checking and cleanup: **Save and clean unused audio** exports the current project and asks before collecting browser-stored sources. Collection runs with an exclusive workspace lock and stopped playback. It protects the live canvas and both saved workspace slots, and checks their references again in the deletion transaction.
 - Import guard: warn above a configurable length or estimated decoded size (default warn at 10 minutes of stereo audio or about 100 MB decoded), because decoded audio can be several hundred MB.
 - Request persistent storage (`navigator.storage.persist()`), show a small storage status, and show a warning if it is denied.
 - Open-project safety (section 4.4).
@@ -220,6 +224,7 @@ Fixes real storage growth and data-loss risks found in the design doc (fresh sou
 Decide how pitched, polyphonic, enveloped sample playback will work. Compare, with measurements: (a) Tone.js `Sampler` using a trimmed copy of the selected region (it does not appear to support a start/end offset per sample, so the region would have to be copied, costing memory); (b) a small custom voice built on `AudioBufferSourceNode.start(when, offset, duration)` with a gain envelope; (c) Tone.js `Sampler` with the full buffer. Evaluate: region support, loop-while-held, polyphony and voice stealing, release envelopes, memory with shared sources, CPU with 16 simultaneous voices, and scheduling latency (including whether Tone's context look-ahead, which defaults to about 100 ms, can be reduced for live playing; verify in the Tone.js version installed).
 - Output: a decision in `docs/decisions.md` with numbers, plus a minimal working voice behind the engine API. **Fallback:** option (b), which needs no extra dependencies and supports regions natively.
 - Tests: the chosen approach plays the region at the correct pitch ratio (`2^((note - rootNote)/12)`, verified by dominant frequency from the tone fixture); 16 overlapping voices produce no exceptions and are all disposed; release does not leave stuck voices.
+- Prototype 0.9.0 uses option (b). See the [measurement and voice API record](docs/decisions.md#m5-voice-engine).
 
 ### M6: Instruments and live MIDI input (design Stage 3)
 
@@ -227,7 +232,7 @@ Decide how pitched, polyphonic, enveloped sample playback will work. Compare, wi
 - **MIDI via Web MIDI:** feature-detect, request access on a user gesture, list devices, handle connect and disconnect, parse note-on, note-off (and note-on with velocity 0), channel (omni by default, optional filter), velocity. No SysEx. CC messages are not handled yet.
 - **Receiver:** an explicit **Arm** toggle on an instrument sets which sound thing receives notes. With none armed, notes go to the selected instrument. The receiving sound thing shows a visible MIDI badge, and the UI says so when nothing can receive.
 - **Stuck-note protection:** all notes off on device disconnect, on disarm, on window blur and on page hide.
-- *(Proposed addition, drop if unwanted)*: a computer-keyboard piano fallback so instruments can be played and tested without a MIDI device.
+- A computer-keyboard piano fallback covers C4–C5 so instruments can be played without a MIDI device.
 - Tests: a MIDI message parser unit suite from synthetic bytes (including running status is not assumed, velocity-0 note-on, channels); a mocked `MIDIAccess` drives note on/off end to end; a disconnect mid-note releases all voices; arming routes notes to the right sound thing and only that one; playing two chords at once respects polyphony; persisting and reopening restores instrument settings (golden fixtures still open, `formatVersion` migration added); unsupported-browser message appears when `requestMIDIAccess` is missing. **Human:** a real keyboard, including unplugging it while a note is held, and the feel and latency.
 
 ### M7: Master tempo and synchronization (design Stage 4)
@@ -235,6 +240,7 @@ Decide how pitched, polyphonic, enveloped sample playback will work. Compare, wi
 - **SPIKE first:** time-stretch options for synchronized loops. Compare repitch (`playbackRate`, changes pitch), Tone.js `GrainPlayer` (pitch-preserving, granular artifacts), and WASM stretchers. **Check every candidate's license** before considering it (some well-known stretch and analysis libraries are GPL or AGPL, which affects distribution) and record it. BPM detection is optional: keep manual entry and tap tempo as the primary way to set an original tempo.
 - Master tempo on the transport. Each sound thing shows its **original tempo marker**, its **master-following state** and its **effective tempo** as three distinct things (design section 9). Sync mode per sound thing: off, repitch or stretch (stretch only if the spike supports it). Quantized start: none, beat or bar. Phase alignment: a loop started mid-bar joins at the correct loop offset, not at zero.
 - Tests (offline render of click-track fixtures, onset detection): at master 90 BPM a 120 BPM 4-beat loop plays at rate 0.75 (repitch); two synchronized loops started on different beats stay aligned across at least 8 bars with onset error within a tolerance agreed in the spike; changing master tempo while playing applies without a gap above a threshold; the original-tempo marker is unchanged by sync. **Human:** stretch quality.
+- Prototype 0.12.0 ships repitch and a four-beat grid. See the [stretch comparison and acceptance tolerance](docs/decisions.md#m7-tempo-sync-and-stretching).
 
 ### M8: Slicing and drum racks (design Stage 5)
 
@@ -242,11 +248,13 @@ Decide how pitched, polyphonic, enveloped sample playback will work. Compare, wi
 - Implement an onset (transient) detector yourself unless the spike finds a suitable permissively licensed library. Slice markers are stored in seconds on the sound thing; the source is never cut.
 - "Create drum rack" produces a **new** sound thing sharing the same source (non-destructive). Pads trigger a slice from the pad click, MIDI and the keyboard fallback; per-pad level; choke groups if the spike confirms them.
 - Tests: the detector finds clicks from the click fixture within 10 ms (tunable) with no false positives on silence; markers always stay inside the source and in order; a drum rack and its parent play independently from one source; deleting the parent leaves the rack working; pad mapping matches the spike's documented layout; golden fixtures still open. **Human:** slicing real drum loops against Ableton/Bitwig behavior.
+- Prototype 0.13.0 ships one bank of 16 pads starting at MIDI 36, with four symmetric choke groups. See the [slicing and pad mapping decisions](docs/decisions.md#m8-sample-slicing-and-drum-racks).
 
 ### M9: Audio/control graph, effects racks and routing (design Stage 6)
 
 - Build the engine graph (section 3): typed ports, edge validation (type compatibility, no audio cycles except through a delay), compile and incremental re-apply, persistence in the project, React Flow edges drawn from it with a distinct visual per connection type.
 - Effects v1 as modular nodes (not built into sound things): filter, delay, reverb, distortion, compressor, using Tone.js built-ins. A rack is the visible chain beneath a sound thing; bypass per effect.
+- **Live waveform scope.** Show the changing audio signal from a selected sound output or the master output. Read the waveform from an analyser at the selected graph output. Verify that an audible source produces a trace, silence settles to a flat line, and changing the selected output changes which signal is shown.
 - **SPIKE: sidechain.** The Web Audio `DynamicsCompressorNode` has no external sidechain input. Evaluate an `AudioWorklet` envelope follower driving a gain node (a "ducker") and a worklet compressor. Fallback if the spike fails: ship routing and effects without sidechain and record it as deferred.
 - Tests (offline render): bypass equals the dry signal; effect order changes the output; deleting a node or edge disconnects audio (no orphan sound); a cycle is rejected with a clear message; the graph round-trips through save/open; adding or removing an effect while playing causes no exceptions and no stuck audio; the canvas edges always match the graph (generated by property test). **Human:** how the effects sound.
 
@@ -323,7 +331,7 @@ Decide how pitched, polyphonic, enveloped sample playback will work. Compare, wi
 
 | Item | Resolution |
 |---|---|
-| Source IDs: fresh internal ID on every project import | M4 adds a content hash and reuses existing sources, because the current approach grows storage on every open. Needs the user's approval. |
+| Source IDs on project import | The user approved byte-identical source reuse in M4. The design now records the SHA-256 matching rule and stable existing IDs. |
 | "Open project replaces the visible workspace" | M4 adds a recoverable previous-workspace slot and an unsaved-changes prompt. |
 | Verification is manual and the CI checks only typecheck and build | M1 adds unit tests, E2E tests with deterministic audio fixtures, and CI gates. |
 | Candidate naming: the doc says "0.4.0", "0.4.0 to 0.4.1" and "candidate 0.4.1" in different places | The candidate is **0.4.1**; the design doc should be corrected in place. |
@@ -331,4 +339,4 @@ Decide how pitched, polyphonic, enveloped sample playback will work. Compare, wi
 | Section 10 numbering: question 3 appears twice | Renumber in place. |
 | Stray `<badge>` markers in the acceptance lists | Replace with plain PASS/FAIL text. |
 | Browser support is not stated | Section 2 proposes Chrome and Edge as targets. |
-| Computer-keyboard instrument fallback | Proposed addition in M6, not in the design doc. |
+| Computer-keyboard instrument fallback | Implemented in M6 for the selected or armed instrument. |

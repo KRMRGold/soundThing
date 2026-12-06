@@ -166,9 +166,9 @@ The canvas and audio engine must remain separate. React Flow edges or node state
 
 IndexedDB stores the browser's working copy: imported audio blobs and the current workspace configuration. The explicit **Save project** action also downloads a self-contained `.soundthing` archive. The archive is ZIP-based and contains a versioned JSON manifest plus the audio assets referenced by the workspace; it does not depend on the original external files or the browser's local database.
 
-**Open project** validates the archive, imports its audio assets into IndexedDB, and replaces the visible workspace. The browser copy remains convenient for reopening the app, while the downloaded project file is the portable backup and transfer format. Browser storage can still be cleared or evicted, so the downloaded file should be kept somewhere safe. The project manifest has an explicit format version to support future migrations as the app's data model grows.
+**Open project** validates the archive and asks before replacing unsaved edits. One transaction imports the audio, saves the outgoing canvas in a previous-workspace slot, and makes the new canvas current. **Restore previous workspace** swaps the two workspaces. The downloaded project file remains the portable backup and transfer format. The project manifest has an explicit format version for migrations.
 
-The current import path assigns fresh internal audio-source IDs when loading a project, so opening the same project repeatedly does not collide with existing in-browser source IDs. Unreferenced older audio records are not yet garbage-collected. OPFS remains an option to investigate if large asset storage or streaming access makes it worthwhile; it is not currently used.
+The user confirmed that byte-identical audio should reuse a stored source. New audio gets an opaque source ID, and later matching imports reuse it by SHA-256. Existing references keep their original IDs. Each sound thing retains independent settings. **Save and clean unused audio** protects the current and previous workspace references and asks before removing unused browser audio. OPFS evaluation remains future work.
 
 ### Deferred technologies
 
@@ -425,7 +425,6 @@ The intended first MIDI milestone is live playing from a connected keyboard, not
 - What are the primary gestures for creating, moving, opening, and playing sound things?
 - How should playback modes be presented and changed?
 - How should edits to imported source audio be handled when several sound things reference it?
-- What source-retention and cleanup rules should apply when no sound thing or active operation uses an audio source?
 - What is the preferred default for creating new objects versus modifying existing ones, given that iteration normally preserves the original?
 - Which Ableton Live and Bitwig Studio slicing/drum-rack behaviors should be matched first?
 - How should modular effect racks be laid out and connected beneath sound things?

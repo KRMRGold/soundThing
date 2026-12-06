@@ -127,7 +127,7 @@ test("keeps imported sources playable after the original moves and reopens a por
   const positions = await page.locator(".react-flow__node").evaluateAll((nodes) =>
     nodes.map((node) => (node as HTMLElement).style.transform));
   await page.reload();
-  await expect(page.getByText(/Restored 3 sound thing/)).toBeVisible();
+  await expect(page.locator(".sound-thing")).toHaveCount(3);
   await expect(second.getByRole("slider", { name: "Rate" })).toHaveValue("2");
   await expect(second.getByRole("slider", { name: "Level" })).toHaveValue("-30");
   await expect.poll(() => page.locator(".react-flow__node").evaluateAll((nodes) =>

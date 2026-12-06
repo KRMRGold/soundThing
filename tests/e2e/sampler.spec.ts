@@ -1,0 +1,497 @@
+import { expect, test, type Locator, type Page } from "@playwright/test";
+import { makeToneWav } from "../fixtures/audio";
+
+const tones = makeToneWav({ segments: [440, 880, 1320].map((freq) => ({ freq, seconds: 1 })) });
+
+async function importSampler(page: Page, wav = tones) {
+  const chooser = page.waitForEvent("filechooser");
+  await page.getByRole("button", { name: /import audio/i }).click();
+  await (await chooser).setFiles({ name: "sampler-tones.wav", mimeType: "audio/wav", buffer: Buffer.from(wav) });
+  const card = page.locator(".sound-thing");
+  await expect(card).toHaveCount(1);
+  await expect.poll(() => page.evaluate(() => Boolean(window.__soundthingTest))).toBe(true);
+  return card;
+}
+
+function regionControl(card: Locator, name: "Start" | "End") {
+  return card.getByRole("slider", { name, exact: true });
+}
+
+async function dragRegion(page: Page, card: Locator, from: number, to: number, edge?: "start" | "end") {
+  const waveform = card.getByRole("group", { name: /sample playback region/i });
+  const bounds = (await waveform.boundingBox())!;
+  const y = bounds.y + bounds.height / 2;
+  if (edge) {
+    const handle = (await waveform.getByRole("button", { name: `Drag sample ${edge}` }).boundingBox())!;
+    await page.mouse.move(handle.x + handle.width / 2, handle.y + handle.height / 2);
+  } else {
+    await page.mouse.move(bounds.x + bounds.width * from, y);
+  }
+  await page.mouse.down();
+  await page.mouse.move(bounds.x + bounds.width * to, y, { steps: 8 });
+  await page.mouse.up();
+}
+
+async function expectFrequency(page: Page, frequency: number) {
+  await expect.poll(() => page.evaluate((target) => {
+    const hooks = window.__soundthingTest!;
+    return hooks.rms() > 0.01 && Math.abs(hooks.dominantFrequency() - target) < 12;
+  }, frequency), { intervals: [40, 60, 90], message: `Expected ${frequency} Hz from the sampler` }).toBe(true);
+}
+
+async function renderRegion(page: Page, settings: { playbackRate: number; loop: boolean; sampleStart: number; sampleEnd: number }, seconds: number) {
+  return page.evaluate(async ({ bytes, settings, seconds }) => {
+    const { registerAudioSource, playSoundThing, disposeAudioEngine, normalizePlaybackSettings } = await import("/src/audio/engine.ts");
+    const hooks = window.__soundthingTest!;
+    const wav = new Blob([Uint8Array.from(atob(bytes), (character) => character.charCodeAt(0))], { type: "audio/wav" });
+    const rendered = await hooks.renderOffline(async () => {
+      const decoded = await registerAudioSource("offline-source", wav);
+      await playSoundThing("offline-card", "offline-source", normalizePlaybackSettings({ ...settings, volumeDb: 0 }, decoded.duration));
+    }, seconds, 1, 24_000);
+    try {
+      return Array.from(rendered.getChannelData(0));
+    } finally {
+      rendered.dispose();
+      disposeAudioEngine();
+    }
+  }, { bytes: Buffer.from(tones).toString("base64"), settings, seconds });
+}
+
+function toneAmplitude(samples: number[], frequency: number, from: number, to: number) {
+  const start = Math.round(from * 24_000);
+  const end = Math.round(to * 24_000);
+  let sine = 0;
+  let cosine = 0;
+  for (let i = start; i < end; i += 1) {
+    const phase = 2 * Math.PI * frequency * i / 24_000;
+    sine += samples[i] * Math.sin(phase);
+    cosine += samples[i] * Math.cos(phase);
+  }
+  return 2 * Math.hypot(sine, cosine) / (end - start);
+}
+
+test.beforeEach(async ({ page }) => {
+  await page.goto("/");
+  await expect(page.getByRole("button", { name: "Open project", exact: true })).toBeEnabled();
+  await expect.poll(() => page.evaluate(() => Boolean(window.__soundthingTest))).toBe(true);
+});
+
+test("waveform zoom reveals raw samples while region handles, playhead and panning use source time", async ({ page }) => {
+  const card = await importSampler(page);
+  const wave = card.getByRole("group", { name: /sample playback region/i });
+  const ruler = card.locator(".waveform-ruler > span");
+  const pan = card.getByRole("slider", { name: "Pan waveform" });
+  const canvas = wave.locator("canvas");
+  const bounds = (await wave.boundingBox())!;
+  const point = { x: bounds.x + bounds.width * 0.25, y: bounds.y + bounds.height / 2 };
+  await page.mouse.move(point.x, point.y);
+  await page.mouse.wheel(0, -160);
+  await expect(pan).toBeVisible();
+  const visible = async () => (await ruler.allTextContents()).map((value) => Number.parseFloat(value));
+  const [start, end] = await pan.evaluate((input: HTMLInputElement) => [input.valueAsNumber, input.valueAsNumber + 3 - Number(input.max)]);
+  expect(Math.abs(start + 0.25 * (end - start) - 0.75)).toBeLessThan(3 / bounds.width);
+  await page.keyboard.down("Shift");
+  await page.mouse.wheel(0, 55);
+  await page.keyboard.up("Shift");
+  await expect.poll(async () => (await visible())[0]).toBeGreaterThan(start);
+  await page.keyboard.down("Shift");
+  await page.mouse.wheel(0, -55);
+  await page.keyboard.up("Shift");
+  await expect.poll(async () => (await visible())[0]).toBeCloseTo(start, 2);
+
+  await dragRegion(page, card, 0.3, 0.7);
+  for (const [edge, fraction] of [["Start", 0.3], ["End", 0.7]] as const) {
+    const control = card.getByRole("slider", { name: edge, exact: true });
+    await expect.poll(async () => Math.abs(Number(await control.getAttribute("value")) - (start + (end - start) * fraction))).toBeLessThan(0.01);
+  }
+  await card.getByRole("combobox", { name: "Mode" }).selectOption("loop");
+  await card.getByRole("button", { name: "Play", exact: true }).click();
+  await expect(wave.locator(".waveform-playhead")).toBeVisible();
+  await pan.press("End");
+  await expect(wave.locator(".waveform-playhead")).toBeHidden();
+  await card.getByRole("button", { name: "Region", exact: true }).click();
+  await expect(wave.locator(".waveform-playhead")).toBeVisible();
+  await card.getByRole("button", { name: "Stop", exact: true }).click();
+
+  const zoom = card.getByRole("button", { name: "Zoom waveform in" });
+  await zoom.evaluate((button: HTMLButtonElement) => {
+    for (let step = 0; step < 13; step += 1) button.click();
+  });
+  const [detailStart, detailEnd] = await visible();
+  expect(detailEnd - detailStart).toBeLessThan(0.002);
+  await expect.poll(() => canvas.evaluate((element: HTMLCanvasElement) => {
+    const { width, height } = element;
+    const data = element.getContext("2d")!.getImageData(0, 0, width, height).data;
+    let hits = 0;
+    let top = height;
+    let bottom = 0;
+    for (let y = 0; y < height; y += 1) {
+      for (let x = 0; x < width; x += 1) {
+        const offset = (y * width + x) * 4;
+        if (data[offset] < 170 || data[offset + 3] < 100) continue;
+        hits += 1;
+        top = Math.min(top, y);
+        bottom = Math.max(bottom, y);
+      }
+    }
+    return hits > width / 2 && hits < width * 4 && bottom - top > 3;
+  })).toBe(true);
+  const originalHeight = await wave.evaluate((element) => element.clientHeight);
+  await card.getByRole("button", { name: "Expand waveform" }).click();
+  expect(await wave.evaluate((element) => element.clientHeight)).toBeGreaterThan(originalHeight * 2);
+  await card.getByRole("button", { name: "Full", exact: true }).click();
+  await expect(pan).toBeHidden();
+  expect(await visible()).toEqual([0, 3]);
+});
+
+test("stereo waveform lanes preserve which channel contains the sound", async ({ page }) => {
+  const left = makeToneWav({ segments: [{ freq: 220, seconds: 0.5 }, { freq: 0, seconds: 0.5 }] });
+  const right = makeToneWav({ segments: [{ freq: 0, seconds: 0.5 }, { freq: 220, seconds: 0.5 }] });
+  const stereo = Buffer.alloc(44 + 2 * (left.length - 44));
+  stereo.set(left.subarray(0, 44));
+  stereo.writeUInt32LE(stereo.length - 8, 4);
+  stereo.writeUInt16LE(2, 22);
+  stereo.writeUInt32LE(24_000 * 4, 28);
+  stereo.writeUInt16LE(4, 32);
+  stereo.writeUInt32LE(stereo.length - 44, 40);
+  for (let index = 44, target = 44; index < left.length; index += 2, target += 4) {
+    stereo.set(left.subarray(index, index + 2), target);
+    stereo.set(right.subarray(index, index + 2), target + 2);
+  }
+  const chooser = page.waitForEvent("filechooser");
+  await page.getByRole("button", { name: /import audio/i }).click();
+  await (await chooser).setFiles({ name: "left-right.wav", mimeType: "audio/wav", buffer: stereo });
+  const canvas = page.locator(".waveform-samples");
+  await expect.poll(() => canvas.evaluate((element: HTMLCanvasElement) => {
+    const { width, height } = element;
+    const pixels = element.getContext("2d")!.getImageData(0, 0, width, height).data;
+    const ink = [0, 0, 0, 0];
+    for (let y = 0; y < height; y += 1) {
+      const center = height * (y < height / 2 ? 0.25 : 0.75);
+      if (Math.abs(y - center) <= 2) continue;
+      for (let x = 0; x < width; x += 1) {
+        const offset = (y * width + x) * 4;
+        if (pixels[offset] > 170 && pixels[offset + 3] > 100) ink[(y < height / 2 ? 0 : 2) + (x < width / 2 ? 0 : 1)] += 1;
+      }
+    }
+    return ink[0] > 25 && ink[3] > 25 && ink[1] < 15 && ink[2] < 15;
+  })).toBe(true);
+});
+
+test("waveform drags and keyboard controls keep the sample inside its source", async ({ page }) => {
+  const card = await importSampler(page);
+  const start = regionControl(card, "Start");
+  const end = regionControl(card, "End");
+
+  await dragRegion(page, card, 0.7, 0.3);
+  expect(Number(await start.inputValue())).toBeCloseTo(0.9, 1);
+  expect(Number(await end.inputValue())).toBeCloseTo(2.1, 1);
+  await dragRegion(page, card, 0, -0.15, "start");
+  await expect(start).toHaveValue("0");
+  await dragRegion(page, card, 0, 1.15, "end");
+  await expect(end).toHaveValue("3");
+  await expect(card.getByText("LENGTH 3.00s")).toBeVisible();
+
+  await start.press("End");
+  await expect(start).toHaveValue("2.99");
+  await end.press("Home");
+  await expect(end).toHaveValue("3");
+  await expect(card.getByText("LENGTH 0.01s")).toBeVisible();
+  await start.press("Home");
+  await start.press("ArrowRight");
+  await end.press("ArrowLeft");
+  await expect(start).toHaveValue("0.01");
+  await expect(end).toHaveValue("2.99");
+  await expect(start).toHaveAttribute("aria-valuetext", "0.01 seconds");
+  await expect(end).toHaveAttribute("aria-valuetext", "2.99 seconds");
+});
+
+for (const mode of ["one-shot", "loop", "repitch"]) {
+  test(`dragging both sample edges keeps ${mode} playback running`, async ({ page }) => {
+    const wav = makeToneWav({ segments: [440, 880, 1320].map((freq) => ({ freq, seconds: 4 })) });
+    const card = await importSampler(page, wav);
+    await card.getByRole("combobox", { name: "Mode" }).selectOption(mode === "one-shot" ? "one-shot" : "loop");
+    if (mode === "repitch") {
+      await card.locator(".sample-tempo summary").click();
+      const bpm = card.getByRole("spinbutton", { name: "Original BPM" });
+      await bpm.fill("100");
+      await bpm.press("Enter");
+      await card.getByRole("combobox", { name: "Tempo sync" }).selectOption("repitch");
+    }
+    const rate = mode === "repitch" ? 1.2 : 1;
+    await card.getByRole("button", { name: "Play", exact: true }).click();
+    await expectFrequency(page, 440 * rate);
+
+    const waveform = card.getByRole("group", { name: /sample playback region/i });
+    const bounds = (await waveform.boundingBox())!;
+    const start = (await waveform.getByRole("button", { name: "Drag sample start" }).boundingBox())!;
+    await page.mouse.move(start.x + start.width / 2, start.y + start.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(bounds.x + bounds.width * 0.43, bounds.y + bounds.height / 2, { steps: 8 });
+    await expect(card.getByRole("button", { name: "Pause", exact: true })).toBeVisible();
+    await expectFrequency(page, 440 * rate);
+    await page.mouse.up();
+    await expectFrequency(page, 880 * rate);
+
+    const cardId = (await card.locator("..").getAttribute("data-id"))!;
+    const position = () => page.evaluate(async (id) => {
+      const { getSoundThingPlayhead } = await import("/src/audio/engine.ts");
+      return getSoundThingPlayhead(id) ?? -1;
+    }, cardId);
+    const regionStart = Number(await regionControl(card, "Start").inputValue());
+    await expect.poll(position).toBeGreaterThan(regionStart + 0.35);
+    const beforeTrim = await position();
+    await dragRegion(page, card, 1, 0.64, "end");
+    expect(await position()).toBeGreaterThanOrEqual(beforeTrim - 0.03);
+    await expect(card.getByRole("button", { name: "Pause", exact: true })).toBeVisible();
+    await expectFrequency(page, 880 * rate);
+    expect(Number(await regionControl(card, "Start").inputValue())).toBeGreaterThan(5);
+    expect(Number(await regionControl(card, "End").inputValue())).toBeLessThan(8);
+
+    if (mode !== "one-shot") await card.getByRole("button", { name: "Stop", exact: true }).click();
+    await expect(card.getByRole("button", { name: "Play", exact: true })).toBeVisible();
+  });
+}
+
+for (const playbackRate of [0.5, 1, 2]) {
+  test(`One-Shot plays only the selected middle tone at ${playbackRate}×`, async ({ page }) => {
+    const duration = 1 / playbackRate;
+    const samples = await renderRegion(page, { playbackRate, loop: false, sampleStart: 1, sampleEnd: 2 }, Math.max(2.1, duration + 0.1));
+    for (const start of [0.05, duration - 0.08]) {
+      expect(toneAmplitude(samples, 880 * playbackRate, start, start + 0.05)).toBeGreaterThan(0.18);
+      expect(toneAmplitude(samples, 440 * playbackRate, start, start + 0.05)).toBeLessThan(0.02);
+      expect(toneAmplitude(samples, 1320 * playbackRate, start, start + 0.05)).toBeLessThan(0.02);
+    }
+    const lastSignal = samples.findLastIndex((sample) => Math.abs(sample) >= 0.001);
+    expect(Math.abs((lastSignal + 1) / 24_000 - duration)).toBeLessThan(0.003);
+    const tail = samples.slice(Math.ceil((duration + 0.01) * 24_000));
+    expect(tail.every((sample) => Math.abs(sample) < 0.001)).toBe(true);
+  });
+}
+
+test("Loop stays in range for four repeats and limits sharp sample jumps at the wrap", async ({ page }) => {
+  const loopLength = 0.21;
+  const samples = await renderRegion(page, { playbackRate: 1, loop: true, sampleStart: 1.05, sampleEnd: 1.26 }, 0.9);
+  for (let repeat = 0; repeat < 4; repeat += 1) {
+    const start = repeat * loopLength + 0.05;
+    expect(toneAmplitude(samples, 880, start, start + 0.1)).toBeGreaterThan(0.2);
+    expect(toneAmplitude(samples, 440, start, start + 0.1)).toBeLessThan(0.01);
+    expect(toneAmplitude(samples, 1320, start, start + 0.1)).toBeLessThan(0.01);
+  }
+  for (let repeat = 1; repeat <= 4; repeat += 1) {
+    const seam = Math.round(repeat * loopLength * 24_000);
+    const jumps = samples.slice(seam - 6, seam + 6).map((value, index) => Math.abs(value - samples[seam - 7 + index]));
+    expect(Math.max(...jumps), `sample jump at wrap ${repeat}`).toBeLessThan(0.09);
+  }
+});
+
+for (const mode of ["One-Shot", "Loop"] as const) {
+  test(`${mode} resumes within the selected region after pause`, async ({ page }) => {
+    const card = await importSampler(page);
+    await dragRegion(page, card, 0.12, 0.87);
+    await card.getByRole("combobox", { name: "Mode" }).selectOption({ label: mode });
+    await card.getByRole("button", { name: "Play", exact: true }).click();
+    await expectFrequency(page, 440);
+    await expectFrequency(page, 880);
+    await card.getByRole("button", { name: "Pause" }).click();
+    const paused = await page.evaluate(() => window.__soundthingTest!.inspectEngine().paused[0].position);
+    expect(paused).toBeGreaterThan(1);
+    expect(paused).toBeLessThan(2);
+    await expect.poll(() => page.evaluate(() => window.__soundthingTest!.rms())).toBeLessThan(0.001);
+    await card.getByRole("button", { name: "Resume" }).click();
+    const resumed = await page.evaluate(() => window.__soundthingTest!.inspectEngine().playing[0].position);
+    expect(resumed).toBeGreaterThanOrEqual(paused);
+    expect(resumed).toBeLessThan(paused + 0.4);
+    await expectFrequency(page, 880);
+  });
+}
+
+test("shared audio keeps independent regions, rate and level through playback and save/open", async ({ page, browser }, testInfo) => {
+  const card = await importSampler(page);
+  await card.getByTitle("Create another sound thing").click();
+  const first = page.locator(".sound-thing").first();
+  const second = page.locator(".sound-thing").last();
+  await expect(page.locator(".sound-thing")).toHaveCount(2);
+
+  await dragRegion(page, first, 0.08, 0.28);
+  await dragRegion(page, second, 0.42, 0.59);
+  for (const sampler of [first, second]) await sampler.getByRole("combobox", { name: "Mode" }).selectOption("loop");
+
+  await first.getByRole("button", { name: "Play", exact: true }).press("Enter");
+  await expectFrequency(page, 440);
+  await first.getByRole("button", { name: "Stop" }).press("Enter");
+  await second.getByRole("button", { name: "Play", exact: true }).press("Enter");
+  await expectFrequency(page, 880);
+  const originalLevel = await page.evaluate(() => window.__soundthingTest!.rms());
+  await second.getByRole("slider", { name: "Rate" }).press("End");
+  await expectFrequency(page, 1760);
+  await second.getByRole("slider", { name: "Level" }).press("Home");
+  await expect.poll(() => page.evaluate(() => window.__soundthingTest!.rms())).toBeLessThan(originalLevel / 4);
+  await expect(first.getByRole("slider", { name: "Level" })).toHaveValue("-6");
+  await expect(first.getByRole("slider", { name: "Rate" })).toHaveValue("1");
+  await first.getByRole("button", { name: "Play", exact: true }).press("Enter");
+  await expect.poll(() => page.evaluate(() => window.__soundthingTest!.inspectEngine().playing.length)).toBe(2);
+  await expectFrequency(page, 440);
+  await first.getByRole("button", { name: "Stop" }).press("Enter");
+  await second.getByRole("button", { name: "Stop" }).press("Enter");
+
+  const expected = [first, second];
+  const readSettings = (sampler: Locator) => Promise.all([
+    regionControl(sampler, "Start").inputValue(),
+    regionControl(sampler, "End").inputValue(),
+    sampler.getByRole("slider", { name: "Rate" }).inputValue(),
+    sampler.getByRole("slider", { name: "Level" }).inputValue(),
+    sampler.getByRole("combobox", { name: "Mode" }).inputValue(),
+  ]);
+  const settings = await Promise.all(expected.map(readSettings));
+  expect(Number(settings[0][1])).toBeLessThan(Number(settings[1][0]));
+  const download = page.waitForEvent("download");
+  await page.getByRole("button", { name: "Save project" }).click();
+  const path = testInfo.outputPath("sampler.soundthing");
+  await (await download).saveAs(path);
+  await page.reload();
+  await expect(page.locator(".sound-thing")).toHaveCount(2);
+  expect(await Promise.all(expected.map(readSettings))).toEqual(settings);
+
+  const context = await browser.newContext();
+  try {
+    const fresh = await context.newPage();
+    await fresh.goto(page.url());
+    const chooser = fresh.waitForEvent("filechooser");
+    await fresh.getByRole("button", { name: "Open project" }).click();
+    await (await chooser).setFiles(path);
+    await expect(fresh.getByText(/2 sound thing\(s\) and 1 audio source\(s\)/)).toBeVisible();
+    const cards = fresh.locator(".sound-thing");
+    expect(await Promise.all([cards.first(), cards.last()].map(readSettings))).toEqual(settings);
+  } finally {
+    await context.close();
+  }
+});
+
+function playheadPercent(element: Element) {
+  const marker = element.getBoundingClientRect();
+  const wave = element.parentElement!.getBoundingClientRect();
+  return (marker.x + marker.width / 2 - wave.x) / wave.width * 100;
+}
+
+test("the waveform playhead advances, holds during pause, and clears when playback ends", async ({ page }) => {
+  const card = await importSampler(page);
+  await dragRegion(page, card, 0.12, 0.9);
+  const marker = card.locator(".waveform-playhead");
+  const position = () => marker.evaluate(playheadPercent);
+  const play = card.getByRole("button", { name: "Play", exact: true });
+  const pause = card.getByRole("button", { name: "Pause", exact: true });
+
+  await expect(marker).toHaveCount(0);
+  await play.click();
+  await expect(marker).toBeVisible();
+  await expect(marker).toHaveCSS("pointer-events", "none");
+  const initial = await position();
+  await expect.poll(position).toBeGreaterThan(initial + 5);
+
+  await pause.press("Enter");
+  await expect(card.getByRole("button", { name: "Resume", exact: true })).toBeVisible();
+  const held = await position();
+  await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 300)));
+  const later = await position();
+  expect(later).toBe(held);
+
+  await card.getByRole("button", { name: "Resume", exact: true }).press("Enter");
+  await expect.poll(position).toBeGreaterThan(held + 3);
+  await card.getByRole("button", { name: "Stop", exact: true }).press("Enter");
+  await expect(marker).toHaveCount(0);
+
+  await dragRegion(page, card, 0.2, 0.42);
+  await play.click();
+  await expect(marker).toBeVisible();
+  await expect(play).toBeVisible();
+  await expect(marker).toHaveCount(0);
+});
+
+test("an offscreen playhead catches up when its card comes back into view", async ({ page }) => {
+  const card = await importSampler(page);
+  await card.getByRole("combobox", { name: "Mode" }).selectOption("loop");
+  await card.getByRole("button", { name: "Play", exact: true }).click();
+  const marker = card.locator(".waveform-playhead");
+  await expect(marker).toBeInViewport();
+
+  await page.mouse.move(25, 130);
+  await page.mouse.down({ button: "middle" });
+  await page.mouse.move(25, 940, { steps: 8 });
+  await page.mouse.up({ button: "middle" });
+  await expect(marker).not.toBeInViewport();
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+
+  const offscreenPosition = await marker.evaluate((element) => element.style.transform);
+  await expect.poll(() => page.evaluate(() =>
+    window.__soundthingTest!.inspectEngine().playing[0]?.position ?? -1)).toBeGreaterThan(0.4);
+  expect(await marker.evaluate((element) => element.style.transform)).toBe(offscreenPosition);
+
+  await page.getByRole("button", { name: "Fit View" }).click();
+  await expect(marker).toBeInViewport();
+  await expect.poll(() => page.evaluate(() => {
+    const marker = document.querySelector(".waveform-playhead")!;
+    const head = marker.getBoundingClientRect();
+    const wave = marker.parentElement!.getBoundingClientRect();
+    const displayed = (head.x + head.width / 2 - wave.x) / wave.width * 3;
+    const audible = window.__soundthingTest!.inspectEngine().playing[0]?.position ?? -1;
+    return Math.abs(displayed - audible);
+  })).toBeLessThan(0.09);
+});
+
+test("simultaneous playheads follow their own regions and playback rates", async ({ page }) => {
+  const card = await importSampler(page);
+  await card.getByTitle("Create another sound thing").click();
+  const first = page.locator(".sound-thing").first();
+  const second = page.locator(".sound-thing").last();
+  await expect(page.locator(".sound-thing")).toHaveCount(2);
+  await dragRegion(page, first, 0.1, 0.38);
+  await dragRegion(page, second, 0.62, 0.84);
+  await first.getByRole("slider", { name: "Rate" }).press("End");
+  await second.getByRole("slider", { name: "Rate" }).press("Home");
+
+  const regions = [];
+  for (const sound of [first, second]) {
+    const start = Number(await regionControl(sound, "Start").inputValue()) / 3 * 100;
+    const end = Number(await regionControl(sound, "End").inputValue()) / 3 * 100;
+    regions.push({ start, end });
+    await sound.getByRole("combobox", { name: "Mode" }).selectOption("loop");
+    await sound.getByRole("button", { name: "Play", exact: true }).press("Enter");
+  }
+  const markers = page.locator(".waveform-playhead");
+  await expect(markers).toHaveCount(2);
+  await expect.poll(() => page.evaluate(() =>
+    window.__soundthingTest!.inspectEngine().playing.map(({ settings }) => settings.playbackRate))).toEqual([2, 0.5]);
+
+  const trace = await markers.evaluateAll(async (elements) => {
+    const trace: { positions: number[]; enginePositions: number[] }[] = [];
+    const start = performance.now();
+    do {
+      await new Promise(requestAnimationFrame);
+      trace.push({
+        positions: elements.map((element) => {
+          const marker = element.getBoundingClientRect();
+          const wave = element.parentElement!.getBoundingClientRect();
+          return (marker.x + marker.width / 2 - wave.x) / wave.width * 100;
+        }),
+        enginePositions: window.__soundthingTest!.inspectEngine().playing.map(({ position }) => position / 3 * 100),
+      });
+    } while (performance.now() - start < 1600);
+    return trace;
+  });
+
+  for (const [index, { start, end }] of regions.entries()) {
+    const positions = trace.map((frame) => frame.positions[index]);
+    expect(Math.min(...positions)).toBeGreaterThanOrEqual(start - 0.4);
+    expect(Math.max(...positions)).toBeLessThanOrEqual(end + 0.4);
+    const deltas = positions.slice(1).map((position, frame) => position - positions[frame]);
+    expect(Math.max(...positions) - Math.min(...positions)).toBeGreaterThan(8);
+    if (index === 0) expect(deltas.filter((delta) => delta < 0).length).toBeGreaterThanOrEqual(2);
+    // A frame can straddle a loop wrap. Measure distance along the selected loop.
+    const aligned = trace.filter((frame) => {
+      const distance = Math.abs(frame.positions[index] - frame.enginePositions[index]);
+      return Math.min(distance, Math.abs(end - start - distance)) < 2;
+    });
+    expect(aligned.length / trace.length).toBeGreaterThan(0.9);
+  }
+});

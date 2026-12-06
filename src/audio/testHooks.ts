@@ -18,6 +18,7 @@ export function installAudioTestHooks() {
   const spectrum = new Float32Array(analyser.frequencyBinCount);
   const hooks = {
     analyser,
+    context,
     dominantFrequency() {
       analyser.getFloatFrequencyData(spectrum);
       let peak = 0;
