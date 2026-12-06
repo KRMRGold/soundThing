@@ -30,7 +30,7 @@ export class SyncedLoop {
     this.startedAt = time;
     this.startBeat = beat;
     this.fadeIn = scheduled?.fadeIn ?? 0;
-    const phaseAtLaunch = beatOffset(beat, tempo.originalBpm, region.sampleEnd - region.sampleStart);
+    const phaseAtLaunch = beatOffset(beat - (tempo.phaseBeat ?? 0), tempo.originalBpm, region.sampleEnd - region.sampleStart);
     this.phaseBeats = scheduled?.position === undefined ? 0
       : ((scheduled.position - region.sampleStart) - phaseAtLaunch) * tempo.originalBpm / 60;
     const offset = repaired?.sourceOffset ?? 0;
@@ -53,7 +53,7 @@ export class SyncedLoop {
   get playbackRate() { return this.clock.bpm / this.tempo.originalBpm; }
 
   getPosition(time = this.context.currentTime) {
-    return this.region.sampleStart + beatOffset(this.clock.beatAt(Math.max(time, this.startedAt)) + this.phaseBeats,
+    return this.region.sampleStart + beatOffset(this.clock.beatAt(Math.max(time, this.startedAt)) + this.phaseBeats - (this.tempo.phaseBeat ?? 0),
       this.tempo.originalBpm, this.region.sampleEnd - this.region.sampleStart);
   }
 

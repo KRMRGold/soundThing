@@ -1,5 +1,68 @@
 # Soundthing test record
 
+## Shared MIDI Record and Overdub button candidate 0.21.0
+
+Tested December 6, 2026 in Windows Chrome from the local 0.20.0 working tree based on `4eb227e`.
+
+- The build, all 31 unit tests, and all 18 focused instrument, recording, and overdub browser tests passed.
+- One simulated CC button recorded a manual loop and overdubbed a held instrument note on the next press. The original audio kept playing. Undo removed the instrument layer, and undoing the first take restored the blank card and its Record binding.
+- A saved blank-card note binding started a fixed-bar take with simulated microphone input, carried over as the completed loop's Overdub binding, and recorded a second pass from the same input. Existing dedicated Play / Stop and Undo overdub mappings passed their browser checks. Physical controllers and microphones remain unverified.
+
+## Blank-card MIDI Record candidate 0.20.0
+
+Tested December 6, 2026 in Windows Chrome from the local 0.19.0 working tree based on `4eb227e`.
+
+- `npm run build` and all 31 unit tests passed. The archive test verified blank-card recording settings and binding restoration and rejected an invalid length and a record binding on a sample card.
+- A simulated CC button started and finished a manual take while its backing loop kept playing. The new loop played on its own and Undo restored the original blank card and binding. A saved MIDI note mapping, microphone input, and one-bar length reopened in a fresh browser profile. The take ran for exactly one second at 240 BPM and played the captured 660 Hz signal. Another press during the fixed take left the scheduled end in place.
+- The focused group passed 17 of 18 browser checks. The manual check timed out when clicking the nested MIDI disclosure after Undo left the card near the viewport edge. Keyboard activation verified the restored settings. Both MIDI recording checks passed twice in the targeted rerun. Physical MIDI and microphone hardware remain unverified.
+
+## Loop MIDI Learn candidate 0.19.0
+
+Tested December 6, 2026 in Windows Chrome from the local 0.18.0 working tree based on `4eb227e`.
+
+- `npm run build` and all 30 unit tests passed. The format 8 test verified saved MIDI and overdub inputs, and rejected invalid and duplicate bindings.
+- All 21 focused Chrome tests passed across instruments, racks, recording, overdub, and routing. The first run's new MIDI test sent its first command after reopen before the listener was ready. The rerun waited for the selected input to connect.
+- The simulated MIDI controller started and stopped a loop, captured a layer from a playing instrument, and removed it while playback continued. Held CC messages fired once per press. A mapped note was reserved on its learned channel while unmapped notes still played the instrument. The bindings and the overdub input worked in a fresh browser profile after opening the exported project.
+- Physical MIDI hardware and the full browser suite were outside the focused verification.
+
+## Single-card overdub input candidate 0.18.0
+
+Tested December 6, 2026 in Windows Chrome from the local 0.17.0 working tree based on `4eb227e`.
+
+- `npm run build` and all 29 unit tests passed. The focused Chrome run passed all 11 overdub, loop recording, and routing tests. In the first run, four tests matched source names in the new menu as well as on the cards. The rerun identified cards by their accessible names.
+- The selected lead started playing after the overdub was armed. Playback of the finished loop contained the base and lead frequencies, with the separate backing card's frequency absent after its transport stopped. Deleting the selected input cancelled a pending take, required a new selection, and left the existing loop and its undo history playable.
+- Physical input and the full browser suite were not part of this candidate's focused verification.
+
+## One-pass overdub candidate 0.17.0
+
+Tested December 6, 2026 in Windows Chrome from the local 0.16.0 working tree based on `4eb227e`.
+
+- `npm run build` and `npm test` passed, including 29 unit tests. The format 7 test checked filter routing and all audio needed to undo a layer, including the base card's combined regions.
+- The full Chrome run passed 76 of 78 tests. The two failures sampled audio during a handoff or before the first analyser window filled. After adjusting those checks to measure the settled signal, both repetitions of all six overdub and routing tests passed on the same runtime build.
+- Chrome verified stacked overdubs, exclusion of the base loop from the other-card input, live undo and redo, silence rejection, and cancellation on stop. A generated mic stream overdubbed onto a repitched loop while remaining unmonitored. The stream closed after capture, and the mix and its undo history worked in a fresh browser profile after opening the archive.
+- A separate production preview smoke check passed overdub and undo with the bundled capture worklet and zero page errors. Physical microphone, sustained sessions with many overdub layers, and other browsers remain unverified.
+
+## Blank-card live loop capture candidate 0.16.0
+
+Tested December 6, 2026 in Windows Chrome from the local 0.15.0 working tree.
+
+- The production build and 28 unit tests passed. Chrome passed 74 of 75 tests in the full run, including all four new capture checks. The existing grouped undo test missed its initial box selection once and passed all three targeted reruns.
+- Manual mix capture filled the armed blank card and started playing without stopping its backing loop. Undo restored the blank card and stopped its voice. Cancelling left the backing loop playing.
+- A fixed recording at 240 BPM captured exactly two seconds for two bars. It played at the expected synced rate and reopened from a portable project with the captured audio and tempo.
+- A generated 660 Hz audio-input stream remained silent on the master during capture. The recorded card then played the 660 Hz signal, and the browser ended the media track. A physical microphone remains unverified.
+- The production preview loaded the capture processor and played the recorded loop without page errors. The development server logged ResizeObserver notices when cards changed size.
+
+## Master meter and filter routing candidate 0.15.0
+
+Tested December 6, 2026 from the local 0.14.3 baseline at `4eb227e` on Windows using packaged Chrome and isolated browser profiles.
+
+- The production build and 28 unit tests passed. Archive tests covered version 6 round trips and rejected missing destinations and duplicate routes.
+- A playing sampler could be wired to a filter without stopping transport. The filtered level fell, bypass restored the dry level, and deleting the filter returned the source to the master. Undo restored the filter and its wiring. Reload and portable reopen restored filter settings and audible routing.
+- Instrument notes and drum pad hits passed through a shared filter. The clip indicator latched at 0 dBFS, stayed lit after playback stopped, and reset on click.
+- A production preview served the meter worklet and showed a live level and an audio wire on a 390-pixel viewport with no horizontal overflow.
+- The full Chrome run passed 70 of 71 tests. The clip test originally relied on four oscillating signals starting close enough in phase. A fixed-signed synthetic fixture makes the overload independent of start phase. The updated check passed three consecutive reruns.
+- Human listening, physical controllers, and other browsers remain unverified.
+
 ## Canvas edit history and silence insertion candidate 0.14.3
 
 Tested December 6, 2026 on Windows from the local 0.14.2 working tree using generated audio and isolated Chrome profiles.

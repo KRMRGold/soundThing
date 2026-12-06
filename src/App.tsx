@@ -2,18 +2,23 @@ import {
   applyNodeChanges,
   Background,
   Controls,
+  Handle,
   MiniMap,
+  Position,
   ReactFlow,
   SelectionMode,
   ReactFlowProvider,
   useReactFlow,
+  type Connection,
+  type Edge,
   type Node,
   type NodeChange,
   type NodeProps,
   type NodeTypes,
 } from "@xyflow/react";
-import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type DragEvent } from "react";
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent } from "react";
 import {
+  describeAudio,
   disposeAudioEngine,
   getDecodedAudio,
   getSoundThingPlayhead,
@@ -28,12 +33,18 @@ import {
   setMasterTempo,
   stopDrumRack,
   stopSoundThing,
+  swapLoopAudio,
   triggerDrumPad,
   updateSoundThingSettings,
   type PlaybackSettings,
   type PreparedAudioSource,
 } from "./audio/engine";
 import { largeAudioSize } from "./audio/importSize";
+import { maxOverdubs, renderOverdub, type OverdubSource, type OverdubVersion } from "./audio/overdub";
+import { allLoopMidiActions, loopMidiActions, midiTriggerKey, recordMidiActions, type LoopMidiAction, type LoopMidiBindings, type MidiTrigger } from "./audio/loopMidi";
+import { defaultBlankLoop, type BlankLoopSettings } from "./audio/loopRecordingSettings";
+import { configureCardMixer } from "./audio/cardMixer";
+import { defaultFilter, type FilterSettings, type RoutingGraph, type StoredFilter } from "./audio/routing";
 import { appendCard, constrainCardMoves, separateMeasuredCards } from "./cardLayout";
 import { EditHistory, type HistoryDirection } from "./editHistory";
 import { defaultInstrument, normalizeInstrumentSettings, type InstrumentSettings } from "./audio/instrumentSettings";
@@ -46,6 +57,13 @@ import { defaultBpm, type SampleTempo } from "./audio/tempo";
 import InstrumentControls from "./components/InstrumentControls";
 import DrumRack from "./components/DrumRack";
 import EmptySound from "./components/EmptySound";
+import { OverdubControl } from "./components/LoopCaptureControl";
+import LoopMidiControl, { loopMidiContext } from "./components/LoopMidiControl";
+import { loopCaptureContext } from "./components/loopCaptureContext";
+import { useLoopCapture } from "./components/useLoopCapture";
+import type { LoopTake } from "./audio/loopCapture";
+import FilterCard from "./components/FilterCard";
+import MasterMeter from "./components/MasterMeter";
 import RecordingControl from "./components/RecordingControl";
 import SilenceControls from "./components/SilenceControls";
 import { cardAudioType, carriesAudio } from "./components/audioDrop";
@@ -82,10 +100,20 @@ type SoundThingData = PlaybackSettings & {
   rack?: DrumRackSettings;
   tempo?: SampleTempo;
   parts?: AudioRegion[];
+  overdubs?: OverdubVersion[];
+  overdubSource?: OverdubSource;
+  midiBindings?: LoopMidiBindings;
+  loopRecording?: BlankLoopSettings;
+  filter?: FilterSettings;
+  outputFilterId?: string;
   padPage?: number;
   onPlay: (id: string, sourceId: string, settings: PlaybackSettings, tempo?: SampleTempo) => void;
   onPause: (id: string) => void;
   onStop: (id: string) => void;
+  onUndoOverdub: (id: string) => void;
+  onOverdub: (id: string) => void;
+  onOverdubSource: (id: string, source: OverdubSource) => void;
+  onLoopRecordingChange: (id: string, settings: BlankLoopSettings) => void;
   onDuplicate: (id: string) => void;
   onCreateInstrument: (id: string) => void;
   onCreateRack: (id: string) => void;
@@ -101,6 +129,7 @@ type SoundThingData = PlaybackSettings & {
   onInstrumentChange: (id: string, settings: Partial<InstrumentSettings>) => void;
   onTempoChange: (id: string, tempo: SampleTempo | undefined) => void;
   onSettingsChange: (id: string, settings: Partial<PlaybackSettings>) => void;
+  onFilterChange: (id: string, settings: Partial<FilterSettings>) => void;
 };
 
 type SoundThingNode = Node<SoundThingData, "soundThing">;
@@ -113,6 +142,11 @@ function changedPlayback(current: PlaybackSettings, next: PlaybackSettings): Par
 }
 const instrumentRouting = createContext<{ armedId: string | null; receiverId?: string; midiInput: boolean }>({ armedId: null, midiInput: false });
 const masterTempo = createContext(defaultBpm);
+const noFilters: StoredFilter[] = [];
+const routingControls = createContext<{ filters: StoredFilter[]; setOutput: (soundId: string, filterId: string | undefined) => void }>({
+  filters: noFilters,
+  setOutput: () => {},
+});
 
 function formatTime(seconds: number): string {
   if (!Number.isFinite(seconds)) return "0:00";
@@ -130,6 +164,7 @@ function SoundThing({ id, data }: NodeProps<SoundThingNode>) {
   const readPlayhead = useCallback(() => getSoundThingPlayhead(id), [id]);
   const { armedId, receiverId, midiInput } = useContext(instrumentRouting);
   const masterBpm = useContext(masterTempo);
+  const { filters, setOutput } = useContext(routingControls);
   const { instrument, rack } = data;
   const empty = !data.sourceId;
   const takesDrop = !rack && !instrument;
@@ -141,7 +176,7 @@ function SoundThing({ id, data }: NodeProps<SoundThingNode>) {
   return (
     <article
       className={`sound-thing${rack ? " drum-rack" : instrument ? " instrument-card" : ""}`}
-      aria-label={rack ? `Drum rack ${data.sourceName}` : instrument ? `Instrument ${data.sourceName}` : undefined}
+      aria-label={rack ? `Drum rack ${data.sourceName}` : instrument ? `Instrument ${data.sourceName}` : data.sourceName}
       onDragOver={(event) => {
         if (!takesDrop || !carriesAudio(event.dataTransfer)) return;
         event.preventDefault(); event.stopPropagation(); event.dataTransfer.dropEffect = "copy";
@@ -157,6 +192,8 @@ function SoundThing({ id, data }: NodeProps<SoundThingNode>) {
         if (control && event.currentTarget.contains(control)) event.preventDefault();
       }}
     >
+      {!empty && filters.length > 0 && <Handle type="source" position={Position.Right} id="audio-out" className="audio-port"
+        aria-label={`Audio output for ${data.sourceName}`} title="Drag audio output to a filter" />}
       <div className="sound-thing-top">
         <span className="object-mark" aria-hidden="true">{rack ? "D" : instrument ? "I" : "S"}</span>
         <div className="sound-thing-heading">
@@ -180,7 +217,8 @@ function SoundThing({ id, data }: NodeProps<SoundThingNode>) {
         </button>
       </div>
 
-      {empty ? <EmptySound onFile={(file) => data.onLoadFile(id, file)}
+      {empty ? <EmptySound id={id} settings={data.loopRecording} bindings={data.midiBindings}
+        onSettingsChange={(settings) => data.onLoopRecordingChange(id, settings)} onFile={(file) => data.onLoadFile(id, file)}
         onGenerate={(shape, drawing, seconds, frequency) => data.onGenerate(id, shape, drawing, seconds, frequency)} /> : rack ? (
         <DrumRack key={data.sourceId} rack={rack} audio={getDecodedAudio(data.sourceId)} waveform={data.waveform}
           duration={data.duration} start={data.sampleStart} end={data.sampleEnd}
@@ -260,6 +298,10 @@ function SoundThing({ id, data }: NodeProps<SoundThingNode>) {
               </select>
             </label>
           </div>
+          <OverdubControl id={id} loop={data.loop} playing={data.playing} canUndo={Boolean(data.overdubs?.length)}
+            source={data.overdubSource} onSourceChange={(source) => data.onOverdubSource(id, source)}
+            onRecord={() => data.onOverdub(id)} onUndo={() => data.onUndoOverdub(id)} />
+          {data.loop && <LoopMidiControl id={id} bindings={data.midiBindings} />}
           {!followsTempo && <div className="setting-row nodrag nopan nowheel">
             <label htmlFor={`rate-${id}`}>Rate</label>
             <input
@@ -292,6 +334,12 @@ function SoundThing({ id, data }: NodeProps<SoundThingNode>) {
         />
         <output>{data.volumeDb} dB</output>
       </div>}
+      {!empty && filters.length > 0 && <label className="card-output nodrag nopan nowheel">Output
+        <select aria-label="Audio output" value={data.outputFilterId ?? ""} onChange={(event) => setOutput(id, event.target.value || undefined)}>
+          <option value="">Master</option>
+          {filters.map((filter) => <option key={filter.id} value={filter.id}>{filter.name}</option>)}
+        </select>
+      </label>}
       {!empty && !rack && <div className="card-source-actions nodrag nopan nowheel">
         <button type="button" draggable className="card-action drag-region" title="Drag the selected audio to a card, pad, or the canvas"
           onDragStart={(event) => { event.dataTransfer.setData(cardAudioType, id); event.dataTransfer.effectAllowed = "copy"; }}>Drag region</button>
@@ -317,10 +365,33 @@ function SoundThing({ id, data }: NodeProps<SoundThingNode>) {
   );
 }
 
-const nodeTypes: NodeTypes = { soundThing: SoundThing };
+function CanvasCard(props: NodeProps<SoundThingNode>) {
+  const { id, data } = props;
+  if (data.filter) return <FilterCard id={id} name={data.sourceName} settings={data.filter}
+    onChange={(changes) => data.onFilterChange(id, changes)} />;
+  return <SoundThing {...props} />;
+}
+
+const nodeTypes: NodeTypes = { soundThing: CanvasCard };
+
+function canvasRouting(nodes: SoundThingNode[]): RoutingGraph | undefined {
+  const filters = nodes.flatMap(({ id, position, data }) => data.filter
+    ? [{ id, name: data.sourceName, position, settings: data.filter }]
+    : []);
+  if (!filters.length) return undefined;
+  const filterIds = new Set(filters.map(({ id }) => id));
+  const routes = nodes.flatMap(({ id, data }) => data.sourceId && data.outputFilterId && filterIds.has(data.outputFilterId)
+    ? [{ soundId: id, filterId: data.outputFilterId }]
+    : []);
+  return { filters, routes };
+}
+
+function snapshotKey({ soundThings, masterBpm: bpm, routing }: Omit<WorkspaceSnapshot, "hasUnsavedChanges">) {
+  return JSON.stringify([bpm ?? defaultBpm, soundThings, routing ?? null]);
+}
 
 function storedSoundThings(nodes: SoundThingNode[]): StoredSoundThing[] {
-  return nodes.map((node) => ({
+  return nodes.filter((node) => !node.data.filter).map((node) => ({
     id: node.id,
     sourceId: node.data.sourceId,
     sourceName: node.data.sourceName,
@@ -339,6 +410,10 @@ function storedSoundThings(nodes: SoundThingNode[]): StoredSoundThing[] {
     ...(node.data.rack && { mode: "drumRack", rack: node.data.rack }),
     ...(node.data.tempo && !node.data.instrument && !node.data.rack && { tempo: node.data.tempo }),
     ...(node.data.parts && !node.data.instrument && !node.data.rack && { parts: node.data.parts }),
+    ...(node.data.overdubs && !node.data.instrument && !node.data.rack && { overdubs: node.data.overdubs }),
+    ...(node.data.overdubSource && { overdubSource: node.data.overdubSource }),
+    ...(node.data.midiBindings && { midiBindings: node.data.midiBindings }),
+    ...(node.data.loopRecording && { loopRecording: node.data.loopRecording }),
   }));
 }
 
@@ -415,12 +490,18 @@ function Canvas() {
   }, [recordEdit, setNodes]);
   const operationInProgress = useRef(true);
   const workspaceAccess = useRef<ReturnType<typeof openWorkspaceAccess> | null>(null);
-  const lastSavedWorkspace = useRef<string | null>(JSON.stringify([defaultBpm, []]));
+  const lastSavedWorkspace = useRef<string | null>(snapshotKey({ soundThings: [] }));
   const fileInput = useRef<HTMLInputElement>(null);
   const projectInput = useRef<HTMLInputElement>(null);
   const { screenToFlowPosition, flowToScreenPosition, getZoom } = useReactFlow();
   const { onMidiNote, releaseAll, setTarget, padPage } = useInstrumentPlayer(operationInProgress, setMessage);
-  const midi = useMidiInput(onMidiNote, releaseAll);
+  const [learning, setLearning] = useState<{ id: string; action: LoopMidiAction } | null>(null);
+  const learningRef = useRef<typeof learning>(null);
+  const cancelMidiLearning = useCallback((id?: string) => {
+    if (!learningRef.current || (id !== undefined && learningRef.current.id !== id)) return;
+    learningRef.current = null;
+    setLearning(null);
+  }, []);
   const selectedReceivers = nodes.filter((node) => node.selected && (node.data.instrument || node.data.rack));
   const armed = nodes.find((node) => node.id === armedId && (node.data.instrument || node.data.rack));
   const receiver = armed ?? (selectedReceivers.length === 1 ? selectedReceivers[0] : undefined);
@@ -435,8 +516,39 @@ function Canvas() {
       return;
     }
     if (rack) setTarget({ id: receiverId, sourceId, sampleEnd, volumeDb, rack });
-    else if (instrument) setTarget({ sourceId, sampleStart, sampleEnd, volumeDb, instrument });
+    else if (instrument) setTarget({ id: receiverId, sourceId, sampleStart, sampleEnd, volumeDb, instrument });
   }, [receiverId, sourceId, sampleStart, sampleEnd, volumeDb, instrument, rack, setTarget]);
+
+  const routing = useMemo(() => canvasRouting(nodes), [nodes]);
+  const filterCards = routing?.filters ?? noFilters;
+  useLayoutEffect(() => {
+    configureCardMixer(new Set(nodes.filter((node) => node.data.sourceId).map((node) => node.id)), filterCards, routing?.routes ?? []);
+  }, [nodes, filterCards, routing]);
+
+  const setOutput = useCallback((soundId: string, filterId: string | undefined) => {
+    if (operationInProgress.current) return;
+    const source = nodesRef.current.find((node) => node.id === soundId);
+    if (!source?.data.sourceId || source.data.outputFilterId === filterId) return;
+    if (filterId && !nodesRef.current.some((node) => node.id === filterId && node.data.filter)) return;
+    editNodes((current) => current.map((node) => node.id === soundId
+      ? { ...node, data: { ...node.data, outputFilterId: filterId } } : node));
+  }, [editNodes]);
+  const routingValue = useMemo(() => ({ filters: filterCards, setOutput }), [filterCards, setOutput]);
+  const edges = useMemo<Edge[]>(() => (routing?.routes ?? []).map(({ soundId, filterId }) => ({
+    id: `audio:${soundId}`, source: soundId, target: filterId, sourceHandle: "audio-out", targetHandle: "audio-in",
+    className: "audio-wire", selectable: false, deletable: false,
+  })), [routing]);
+
+  const validConnection = useCallback((wire: Connection | Edge) =>
+    wire.sourceHandle === "audio-out" && wire.targetHandle === "audio-in"
+    && nodesRef.current.some((node) => node.id === wire.source && node.data.sourceId)
+    && nodesRef.current.some((node) => node.id === wire.target && node.data.filter), []);
+
+  const updateFilter = useCallback((id: string, changes: Partial<FilterSettings>) => {
+    if (operationInProgress.current) return;
+    editNodes((current) => current.map((node) => node.id === id && node.data.filter
+      ? { ...node, data: { ...node.data, filter: { ...node.data.filter, ...changes } } } : node));
+  }, [editNodes]);
 
   const beginOperation = useCallback((status: string) => {
     if (operationInProgress.current) return false;
@@ -451,18 +563,6 @@ function Canvas() {
     setBusy(null);
   }, []);
 
-  const updateSettings = useCallback((id: string, settings: Partial<PlaybackSettings>) => {
-    const current = nodesRef.current.find((node) => node.id === id)?.data;
-    if (!current) return;
-    const changes = changedPlayback(current, { ...current, ...settings });
-    if (!Object.keys(changes).length) return;
-    updateSoundThingSettings(id, changes);
-    if (changes.volumeDb !== undefined) stopDrumRack(id);
-    editNodes((nodes) => nodes.map((node) =>
-      node.id === id ? { ...node, data: { ...node.data, ...changes } } : node,
-    ));
-  }, [editNodes]);
-
   const updateInstrument = useCallback((id: string, settings: Partial<InstrumentSettings>) => {
     editNodes((current) => current.map((node) => node.id === id && node.data.instrument
       ? { ...node, data: { ...node.data, instrument: normalizeInstrumentSettings({ ...node.data.instrument, ...settings }) } }
@@ -473,21 +573,6 @@ function Canvas() {
     releaseAll();
     setArmedId((current) => current === id ? null : id);
   }, [releaseAll]);
-
-  const stop = useCallback((id: string) => {
-    stopSoundThing(id);
-    setNodes((current) => current.map((node) =>
-      node.id === id ? { ...node, data: { ...node.data, playing: false, paused: false } } : node,
-    ));
-  }, [setNodes]);
-
-  const updateTempo = useCallback((id: string, tempo: SampleTempo | undefined) => {
-    const previous = nodesRef.current.find((node) => node.id === id)?.data.tempo;
-    if (previous?.originalBpm === tempo?.originalBpm && previous?.sync === tempo?.sync && previous?.quantize === tempo?.quantize) return;
-    stopSoundThing(id);
-    editNodes((current) => current.map((node) => node.id === id
-      ? { ...node, data: { ...node.data, tempo, playing: false, paused: false } } : node));
-  }, [editNodes]);
 
   const play = useCallback(async (id: string, sourceId: string, settings: PlaybackSettings, tempo?: SampleTempo) => {
     if (operationInProgress.current) return;
@@ -506,15 +591,269 @@ function Canvas() {
     }
   }, [setNodes]);
 
+  const saveLoopTake = useCallback(async (id: string, take: LoopTake) => {
+    if ("channels" in take) {
+      if (!beginOperation("Saving overdub…")) return false;
+      try {
+        const before = nodesRef.current.find((node) => node.id === id)?.data;
+        const base = before && getDecodedAudio(before.sourceId);
+        if (!before || !base || !take.valid()) {
+          setMessage("The loop changed during the overdub. Start another pass when it is playing.");
+          return true;
+        }
+        const blob = renderOverdub(base, take.channels, before.sampleStart, before.sampleEnd);
+        if (!blob) {
+          setMessage("No audio reached the overdub input.");
+          return true;
+        }
+        const audio = await manageAudio(blob, "Overdub.wav");
+        if (!audio) return false;
+        const current = nodesRef.current.find((node) => node.id === id)?.data;
+        if (!current || !take.valid() || !swapLoopAudio(id, audio.sourceId, current)) {
+          setMessage("The loop changed before the overdub could be added.");
+          return true;
+        }
+        const overdubs = [...(before.overdubs ?? []), { sourceId: before.sourceId, parts: before.parts }].slice(-maxOverdubs);
+        editNodes((nodes) => nodes.map((node) => node.id === id ? {
+          ...node, data: { ...node.data, sourceId: audio.sourceId, waveform: audio.waveform, parts: undefined, overdubs },
+        } : node));
+        return true;
+      } catch (error) {
+        setMessage(error instanceof Error ? error.message : "Could not save the overdub.");
+        return false;
+      } finally {
+        finishOperation();
+      }
+    }
+    if (!beginOperation("Saving recorded loop…")) return false;
+    let stored: { audio: ManagedAudio; settings: PlaybackSettings } | undefined;
+    try {
+      const audio = await manageAudio(take.blob, "Recorded loop.wav");
+      if (!audio) return false;
+      const settings = { ...normalizePlaybackSettings({}, audio.duration), loop: true };
+      if (!nodesRef.current.some((node) => node.id === id && !node.data.sourceId)) return false;
+      editNodes((current) => current.map((node) => {
+        if (node.id !== id) return node;
+        const recordBinding = node.data.midiBindings?.record;
+        return {
+          ...node,
+          data: {
+            ...node.data, ...audio, ...settings, tempo: take.tempo, loopRecording: undefined,
+            midiBindings: recordBinding && { overdub: recordBinding },
+            overdubSource: recordBinding && node.data.loopRecording?.source === "mic" ? "mic" : undefined,
+          },
+        };
+      }));
+      stored = { audio, settings };
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "Could not save the recorded loop.");
+    } finally {
+      finishOperation();
+    }
+    if (!stored) return false;
+    await play(id, stored.audio.sourceId, stored.settings, take.tempo);
+    return true;
+  }, [beginOperation, editNodes, finishOperation, play]);
+
+  const loopCapture = useLoopCapture(saveLoopTake, setMessage);
+  const captureActive = loopCapture.active;
+  const cancelLoopCapture = loopCapture.cancel;
+  const stopLoopCapture = loopCapture.stop;
+  const capturing = loopCapture.status !== null;
+  const startLoopCapture = loopCapture.start;
+  const startCapture = useCallback(async (id: string, settings: Parameters<typeof startLoopCapture>[1]) => {
+    if (operationInProgress.current || captureActive.current) return;
+    if (settings.source === "card" && !nodesRef.current.some((node) =>
+      node.id === settings.sourceCardId && node.id !== id && node.data.sourceId)) {
+      setMessage("Choose an available card as the overdub input.");
+      return;
+    }
+    cancelMidiLearning();
+    setMessage("");
+    await startLoopCapture(id, settings);
+  }, [cancelMidiLearning, captureActive, startLoopCapture]);
+
+  const overdub = useCallback((id: string) => {
+    const data = nodesRef.current.find((node) => node.id === id)?.data;
+    if (!data?.playing || !data.loop) return;
+    const source = data.overdubSource;
+    if (source?.startsWith("card:")) {
+      void startCapture(id, { source: "card", overdubId: id, sourceCardId: source.slice(5) });
+    } else {
+      void startCapture(id, { source: source === "mic" ? "mic" : "otherCards", overdubId: id });
+    }
+  }, [startCapture]);
+
+  const changeLoopRecording = useCallback((id: string, settings: BlankLoopSettings) => {
+    if (operationInProgress.current || captureActive.current?.cardId === id) return;
+    const loopRecording = settings.source === defaultBlankLoop.source && settings.bars === defaultBlankLoop.bars ? undefined : settings;
+    editNodes((current) => current.map((node) => node.id === id && !node.data.sourceId && !node.data.filter
+      ? { ...node, data: { ...node.data, loopRecording } } : node));
+  }, [captureActive, editNodes]);
+
+  const setOverdubSource = useCallback((id: string, source: OverdubSource) => {
+    if (operationInProgress.current || captureActive.current) return;
+    editNodes((current) => current.map((node) => node.id === id
+      ? { ...node, data: { ...node.data, overdubSource: source === "otherCards" ? undefined : source } } : node));
+  }, [captureActive, editNodes]);
+
+  const overdubInputs = useMemo(() => {
+    const totals = new Map<string, number>();
+    const inputs = nodes.flatMap(({ id, data }) => {
+      if (!data.sourceId) return [];
+      const kind = data.instrument ? "Instrument · " : data.rack ? "Drum rack · " : "";
+      const label = kind + data.sourceName;
+      totals.set(label, (totals.get(label) ?? 0) + 1);
+      return [{ id, label }];
+    });
+    const ordered = new Map<string, number>();
+    return inputs.map(({ id, label }) => {
+      if (totals.get(label) === 1) return { id, label };
+      const number = (ordered.get(label) ?? 0) + 1;
+      ordered.set(label, number);
+      return { id, label: `${label} (${number})` };
+    });
+  }, [nodes]);
+  const captureValue = useMemo(() => ({
+    status: loopCapture.status,
+    inputs: overdubInputs,
+    start: startCapture,
+    cancel: loopCapture.cancel, stop: loopCapture.stop, retry: loopCapture.retry,
+  }), [loopCapture.status, overdubInputs, startCapture, loopCapture.cancel, loopCapture.stop, loopCapture.retry]);
+
+  const cancelOverdub = useCallback((id: string) => {
+    if (captureActive.current?.overdub && captureActive.current.cardId === id) cancelLoopCapture();
+  }, [captureActive, cancelLoopCapture]);
+
+  const stop = useCallback((id: string) => {
+    cancelOverdub(id);
+    stopSoundThing(id);
+    setNodes((current) => current.map((node) =>
+      node.id === id ? { ...node, data: { ...node.data, playing: false, paused: false } } : node,
+    ));
+  }, [cancelOverdub, setNodes]);
+
+  const updateSettings = useCallback((id: string, settings: Partial<PlaybackSettings>) => {
+    const current = nodesRef.current.find((node) => node.id === id)?.data;
+    if (!current) return;
+    const changes = changedPlayback(current, { ...current, ...settings });
+    if (!Object.keys(changes).length) return;
+    if (changes.loop === false) cancelMidiLearning(id);
+    if (Object.keys(changes).some((key) => key !== "volumeDb")) cancelOverdub(id);
+    updateSoundThingSettings(id, changes);
+    if (changes.volumeDb !== undefined) stopDrumRack(id);
+    editNodes((nodes) => nodes.map((node) =>
+      node.id === id ? { ...node, data: { ...node.data, ...changes } } : node,
+    ));
+  }, [cancelMidiLearning, cancelOverdub, editNodes]);
+
+  const updateTempo = useCallback((id: string, tempo: SampleTempo | undefined) => {
+    const previous = nodesRef.current.find((node) => node.id === id)?.data.tempo;
+    if (previous?.originalBpm === tempo?.originalBpm && previous?.sync === tempo?.sync && previous?.quantize === tempo?.quantize && previous?.phaseBeat === tempo?.phaseBeat) return;
+    cancelOverdub(id);
+    stopSoundThing(id);
+    editNodes((current) => current.map((node) => node.id === id
+      ? { ...node, data: { ...node.data, tempo, playing: false, paused: false } } : node));
+  }, [cancelOverdub, editNodes]);
+
+  const undoOverdub = useCallback((id: string) => {
+    if (operationInProgress.current || captureActive.current) return;
+    const data = nodesRef.current.find((node) => node.id === id)?.data;
+    const last = data?.overdubs?.at(-1);
+    const original = last && getDecodedAudio(last.sourceId);
+    if (!data || !last || !original) return;
+    const waveform = describeAudio(original).waveform;
+    if (data.playing && data.loop) swapLoopAudio(id, last.sourceId, data);
+    else if (data.playing) stop(id);
+    const overdubs = data.overdubs?.slice(0, -1);
+    editNodes((nodes) => nodes.map((node) => node.id === id ? {
+      ...node, data: { ...node.data, ...last, waveform, overdubs: overdubs?.length ? overdubs : undefined },
+    } : node));
+    setMessage("");
+  }, [captureActive, editNodes, stop]);
+
   const pause = useCallback((id: string) => {
+    cancelOverdub(id);
     const didPause = pauseSoundThing(id);
     if (!didPause) return;
     setNodes((current) => current.map((node) =>
       node.id === id ? { ...node, data: { ...node.data, playing: false, paused: true } } : node,
     ));
-  }, [setNodes]);
+  }, [cancelOverdub, setNodes]);
 
+  const learnMidi = useCallback((id: string, action: LoopMidiAction) => {
+    if (operationInProgress.current || captureActive.current) return;
+    const next = { id, action };
+    setMessage("");
+    learningRef.current = next;
+    setLearning(next);
+  }, [captureActive]);
 
+  const clearMidi = useCallback((id: string, action: LoopMidiAction) => {
+    if (operationInProgress.current || captureActive.current) return;
+    cancelMidiLearning(id);
+    editNodes((current) => current.map((node) => {
+      if (node.id !== id || !node.data.midiBindings?.[action]) return node;
+      const midiBindings = { ...node.data.midiBindings };
+      delete midiBindings[action];
+      return { ...node, data: { ...node.data, midiBindings: Object.keys(midiBindings).length ? midiBindings : undefined } };
+    }));
+  }, [cancelMidiLearning, captureActive, editNodes]);
+
+  const onLoopMidi = useCallback((trigger: MidiTrigger) => {
+    if (operationInProgress.current || document.visibilityState === "hidden") return false;
+    const key = midiTriggerKey(trigger);
+    const current = nodesRef.current;
+    const pending = learningRef.current;
+    if (pending) {
+      cancelMidiLearning();
+      const target = current.find((node) => node.id === pending.id && !node.data.filter);
+      if (!target) return false;
+      const { data } = target;
+      const allowed = pending.action === "record" ? !data.sourceId : data.sourceId && data.loop && !data.instrument && !data.rack;
+      if (!allowed) return false;
+      const collision = current.some((node) => allLoopMidiActions.some((action) => {
+        const binding = node.data.midiBindings?.[action];
+        return binding && midiTriggerKey(binding) === key && (node.id !== pending.id || action !== pending.action);
+      }));
+      if (collision) {
+        setMessage("That MIDI control is already assigned. Clear its binding to reuse it.");
+        return true;
+      }
+      editNodes((nodes) => nodes.map((node) => node.id === target.id
+        ? { ...node, data: { ...node.data, midiBindings: { ...node.data.midiBindings, [pending.action]: trigger } } } : node));
+      return true;
+    }
+    for (const { id, data } of current) {
+      if (!data.midiBindings || data.filter) continue;
+      const actions = !data.sourceId ? recordMidiActions : data.loop ? loopMidiActions : [];
+      const action = actions.find((candidate) => {
+        const binding = data.midiBindings?.[candidate];
+        return binding && midiTriggerKey(binding) === key;
+      });
+      if (!action) continue;
+      if (action === "record") {
+        if (captureActive.current?.cardId === id) stopLoopCapture();
+        else if (!captureActive.current) void startCapture(id, data.loopRecording ?? defaultBlankLoop);
+      } else if (action === "overdub") overdub(id);
+      else if (action === "undoOverdub") undoOverdub(id);
+      else if (data.playing) stop(id);
+      else void play(id, data.sourceId, data, data.tempo);
+      return true;
+    }
+    return false;
+  }, [cancelMidiLearning, captureActive, editNodes, overdub, play, startCapture, stop, stopLoopCapture, undoOverdub]);
+
+  const midi = useMidiInput(onMidiNote, releaseAll, onLoopMidi);
+  const { enable: enableMidi } = midi;
+  const midiAvailable = Boolean(midi.input);
+  useEffect(() => {
+    if (!midiAvailable) cancelMidiLearning();
+  }, [cancelMidiLearning, midiAvailable]);
+  const midiControls = useMemo(() => ({
+    enabled: midi.enabled, connected: midiAvailable, pending: midi.pending, blocked: capturing, error: midi.error, learning,
+    enable: () => void enableMidi(), learn: learnMidi, clear: clearMidi, cancel: cancelMidiLearning,
+  }), [midi.enabled, midiAvailable, midi.pending, midi.error, capturing, learning, enableMidi, learnMidi, clearMidi, cancelMidiLearning]);
 
   const layoutFrame = useRef<number | null>(null);
   const resizedCards = useRef(new Set<string>());
@@ -533,6 +872,9 @@ function Canvas() {
     const current = nodesRef.current;
     let next = applyNodeChanges(changes, current);
     if (moving.size) next = constrainCardMoves(current, next, moving, snapDistance);
+    const removed = new Set(changes.flatMap((change) => change.type === "remove" ? [change.id] : []));
+    if (removed.size) next = next.map((node) => node.data.outputFilterId && removed.has(node.data.outputFilterId)
+      ? { ...node, data: { ...node.data, outputFilterId: undefined } } : node);
     if (changes.some((change) => change.type === "position" && change.dragging === true)) {
       cardGesture.current ??= Symbol();
     }
@@ -558,10 +900,11 @@ function Canvas() {
   }, [getZoom, recordEdit, setNodes]);
 
   const applyHistory = useCallback((direction: HistoryDirection) => {
-    if (operationInProgress.current || cardGesture.current || rangeGesture.current) return;
+    if (operationInProgress.current || captureActive.current || cardGesture.current || rangeGesture.current) return;
     const current = nodesRef.current;
     const entry = history.step(direction, { nodes: current, bpm: masterBpmRef.current });
     if (!entry) return;
+    cancelMidiLearning();
     cancelLayout();
     const present = new Map(current.map((node) => [node.id, node]));
     const retained = new Set(entry.nodes.map((node) => node.id));
@@ -578,15 +921,20 @@ function Canvas() {
       if (oldData && oldData.rack && (!sameAudio || oldData.rack !== node.data.rack || oldData.volumeDb !== node.data.volumeDb)) {
         stopDrumRack(node.id);
       }
+      const sameLoop = oldData && oldData.tempo === node.data.tempo && oldData.loop && node.data.loop
+        && (oldData.overdubs || node.data.overdubs)
+        && (oldData.overdubs?.[0]?.sourceId ?? oldData.sourceId) === (node.data.overdubs?.[0]?.sourceId ?? node.data.sourceId);
+      const swapped = !sameAudio && sameLoop && oldData.playing && swapLoopAudio(node.id, node.data.sourceId, node.data);
       if (sameAudio && oldData) {
         const changed = changedPlayback(oldData, node.data);
         if (Object.keys(changed).length) updateSoundThingSettings(node.id, changed);
-      } else if (oldData) {
+      } else if (oldData && !swapped && !(sameLoop && oldData.paused)) {
         stopSoundThing(node.id);
       }
       const live = nodesRef.current.find((liveNode) => liveNode.id === node.id)?.data;
       return { ...node, measured: old?.measured, selected: old?.selected ?? node.selected, dragging: false,
-        data: { ...node.data, playing: sameAudio && Boolean(live?.playing), paused: sameAudio && Boolean(live?.paused) } };
+        data: { ...node.data, playing: (sameAudio || Boolean(swapped)) && Boolean(live?.playing),
+          paused: (sameAudio || Boolean(sameLoop)) && Boolean(live?.paused) } };
     });
     setArmedId((id) => id && retained.has(id) ? id : null);
     if (entry.bpm !== masterBpmRef.current) {
@@ -596,7 +944,7 @@ function Canvas() {
     }
     setNodes(restored);
     refreshHistoryControls();
-  }, [cancelLayout, history, refreshHistoryControls, setNodes]);
+  }, [cancelLayout, cancelMidiLearning, captureActive, history, refreshHistoryControls, setNodes]);
 
   useEffect(() => {
     function endRange(event: PointerEvent) {
@@ -625,9 +973,10 @@ function Canvas() {
   }, [applyHistory]);
 
   const readWorkspace = useCallback((): WorkspaceSnapshot => {
-    const soundThings = storedSoundThings(nodesRef.current);
-    const bpm = masterBpmRef.current;
-    return { soundThings, masterBpm: bpm, hasUnsavedChanges: JSON.stringify([bpm, soundThings]) !== lastSavedWorkspace.current };
+    const snapshot = {
+      soundThings: storedSoundThings(nodesRef.current), masterBpm: masterBpmRef.current, routing: canvasRouting(nodesRef.current),
+    };
+    return { ...snapshot, hasUnsavedChanges: snapshotKey(snapshot) !== lastSavedWorkspace.current };
   }, []);
 
   const duplicate = useCallback((id: string) => {
@@ -643,6 +992,7 @@ function Canvas() {
         playbackRate: 1,
         volumeDb: -6,
         loop: false,
+        midiBindings: undefined,
         playing: false,
         paused: false,
       },
@@ -656,7 +1006,8 @@ function Canvas() {
     const copy: SoundThingNode = {
       id: crypto.randomUUID(), type: "soundThing", selected: true,
       position: { x: original.position.x + 340, y: original.position.y + 45 },
-      data: { ...original.data, instrument: defaultInstrument, parts: undefined, playing: false, paused: false },
+      data: { ...original.data, instrument: defaultInstrument, parts: undefined, overdubs: undefined,
+        midiBindings: undefined, overdubSource: undefined, playing: false, paused: false },
     };
     editNodes((current) => appendCard(current.map((node) => node.selected ? { ...node, selected: false } : node), copy));
     setMessage("");
@@ -675,7 +1026,8 @@ function Canvas() {
     const copy: SoundThingNode = {
       id: crypto.randomUUID(), type: "soundThing", selected: true,
       position: { x: original.position.x + 340, y: original.position.y + 45 },
-      data: { ...original.data, ...range, duration: audio.duration, volumeDb: original.data.volumeDb, tempo: undefined, parts: undefined, rack, playing: false, paused: false },
+      data: { ...original.data, ...range, duration: audio.duration, volumeDb: original.data.volumeDb, tempo: undefined,
+        parts: undefined, overdubs: undefined, midiBindings: undefined, overdubSource: undefined, rack, playing: false, paused: false },
     };
     editNodes((current) => appendCard(current.map((node) => node.selected ? { ...node, selected: false } : node), copy));
   }, [editNodes]);
@@ -698,7 +1050,7 @@ function Canvas() {
       if (!audio) return;
       stopSoundThing(id);
       editNodes((current) => current.map((node) => node.id === id ? {
-        ...node, data: { ...node.data, ...audio, ...normalizePlaybackSettings({ playbackRate: node.data.playbackRate, volumeDb: node.data.volumeDb, loop: node.data.loop }, audio.duration), parts, tempo: undefined, playing: false, paused: false },
+        ...node, data: { ...node.data, ...audio, ...normalizePlaybackSettings({ playbackRate: node.data.playbackRate, volumeDb: node.data.volumeDb, loop: node.data.loop }, audio.duration), parts, overdubs: undefined, tempo: undefined, playing: false, paused: false },
       } : node));
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "Could not combine the regions.");
@@ -706,17 +1058,18 @@ function Canvas() {
   }, [beginOperation, finishOperation, editNodes]);
 
   const writeCardAudio = useCallback(async (id: string, load: () => Promise<ManagedAudio | null>) => {
-    if (!beginOperation("Preparing audio…")) return;
+    if (captureActive.current?.cardId === id || !beginOperation("Preparing audio…")) return;
+    cancelMidiLearning(id);
     try {
       const audio = await load();
       if (!audio) return;
       editNodes((current) => current.map((node) => node.id === id && !node.data.sourceId ? {
-        ...node, data: { ...node.data, ...wholeAudio(audio) },
+        ...node, data: { ...node.data, ...wholeAudio(audio), midiBindings: undefined, loopRecording: undefined },
       } : node));
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "Could not load the sound.");
     } finally { finishOperation(); }
-  }, [beginOperation, finishOperation, editNodes]);
+  }, [beginOperation, cancelMidiLearning, captureActive, finishOperation, editNodes]);
 
   const loadCardFile = useCallback((id: string, file: File) => void writeCardAudio(id, () => manageAudio(file, file.name)), [writeCardAudio]);
   const generateCardAudio = useCallback((id: string, shape: WaveShape, drawing: Float32Array, seconds: number, frequency: number) => {
@@ -729,7 +1082,7 @@ function Canvas() {
     const file = transfer.files[0];
     const from = nodesRef.current.find((node) => node.id === fromId)?.data;
     const into = nodesRef.current.find((node) => node.id === id)?.data;
-    if (!into) return;
+    if (!into || captureActive.current?.cardId === id) return;
     if (slot !== undefined && into.rack) {
       const rack = into.rack;
       if (slot >= rackPadCount(rack) || (!from?.sourceId && !file) || !beginOperation("Loading pad…")) return;
@@ -749,14 +1102,16 @@ function Canvas() {
       if (into.sourceId) {
         await appendOrEditParts(id, [...(into.parts ?? [selectedRegion(into)]), selectedRegion(from)]);
       } else {
+        cancelMidiLearning(id);
         editNodes((current) => current.map((node) => node.id === id ? {
           ...node, data: { ...node.data, sourceId: from.sourceId, sourceName: from.sourceName, duration: from.duration,
-            waveform: from.waveform, ...normalizePlaybackSettings({ sampleStart: from.sampleStart, sampleEnd: from.sampleEnd }, from.duration) },
+            waveform: from.waveform, midiBindings: undefined, loopRecording: undefined,
+            ...normalizePlaybackSettings({ sampleStart: from.sampleStart, sampleEnd: from.sampleEnd }, from.duration) },
         } : node));
       }
     } else if (file && !into.sourceId) loadCardFile(id, file);
     else if (file) setMessage("Drop files on a blank card, drum pad, or the canvas.");
-  }, [appendOrEditParts, beginOperation, finishOperation, loadCardFile, editNodes, updateRack]);
+  }, [appendOrEditParts, beginOperation, cancelMidiLearning, captureActive, finishOperation, loadCardFile, editNodes, updateRack]);
 
   const addSilence = useCallback(async (id: string, insertion: SilenceInsertion, slot?: number) => {
     const node = nodesRef.current.find((entry) => entry.id === id);
@@ -809,7 +1164,7 @@ function Canvas() {
         ...region, playbackRate: data.playbackRate, volumeDb: data.volumeDb, loop: data.loop,
       }, edited.duration);
       editNodes((current) => current.map((entry) => entry.id === id ? {
-        ...entry, data: { ...entry.data, ...edited, ...settings, parts: keepParts ? parts : undefined, playing: false, paused: false },
+        ...entry, data: { ...entry.data, ...edited, ...settings, parts: keepParts ? parts : undefined, overdubs: undefined, playing: false, paused: false },
       } : entry));
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "Could not insert silence.");
@@ -845,12 +1200,20 @@ function Canvas() {
         instrument: normalized.instrument,
         rack: normalized.rack,
         parts: normalized.parts,
+        overdubs: normalized.overdubs,
+        overdubSource: normalized.overdubSource,
+        midiBindings: normalized.midiBindings,
+        loopRecording: normalized.loopRecording,
         tempo: normalized.tempo,
         playing: false,
         paused: false,
         onPlay: play,
         onPause: pause,
         onStop: stop,
+        onUndoOverdub: undoOverdub,
+        onOverdub: overdub,
+        onOverdubSource: setOverdubSource,
+        onLoopRecordingChange: changeLoopRecording,
         onDuplicate: duplicate,
         onCreateInstrument: createInstrument,
         onCreateRack: createRack,
@@ -866,21 +1229,32 @@ function Canvas() {
         onInstrumentChange: updateInstrument,
         onTempoChange: updateTempo,
         onSettingsChange: updateSettings,
+        onFilterChange: updateFilter,
       },
     };
-  }, [addSilence, appendOrEditParts, changePadPage, createInstrument, createRack, dropOnCard, duplicate, generateCardAudio, loadCardFile,
-    pause, play, playPad, stop, toggleArm, updateInstrument, updateRack, updateSettings, updateTempo]);
+  }, [addSilence, appendOrEditParts, changeLoopRecording, changePadPage, createInstrument, createRack, dropOnCard, duplicate, generateCardAudio, loadCardFile,
+    overdub, pause, play, playPad, setOverdubSource, stop, toggleArm, undoOverdub, updateFilter, updateInstrument, updateRack, updateSettings, updateTempo]);
+
+  const makeFilter = useCallback(({ id, name, position, settings }: StoredFilter): SoundThingNode => {
+    const node = makeNode({ id, sourceId: "", sourceName: name, duration: 0, waveform: [], position,
+      ...normalizePlaybackSettings({}, 0), mode: "empty" });
+    return { ...node, data: { ...node.data, filter: settings } };
+  }, [makeNode]);
 
   const applyWorkspace = useCallback((snapshot: WorkspaceSnapshot, audio: Map<string, PreparedAudioSource>) => {
     cancelLayout();
+    cancelMidiLearning();
     history.clear();
     cardGesture.current = undefined;
     rangeGesture.current = null;
     refreshHistoryControls();
-    const nextNodes = snapshot.soundThings.map((stored) => {
+    const outputs = new Map(snapshot.routing?.routes.map(({ soundId, filterId }) => [soundId, filterId]));
+    const nextNodes: SoundThingNode[] = snapshot.soundThings.map((stored) => {
       const source = audio.get(stored.sourceId);
-      return makeNode((stored.mode === "instrument" || stored.mode === "drumRack") && source ? { ...stored, duration: source.duration } : stored);
+      const node = makeNode((stored.mode === "instrument" || stored.mode === "drumRack") && source ? { ...stored, duration: source.duration } : stored);
+      return { ...node, data: { ...node.data, outputFilterId: outputs.get(node.id) } };
     });
+    nextNodes.push(...(snapshot.routing?.filters ?? []).map(makeFilter));
     setTarget(null);
     setArmedId(null);
     const bpm = snapshot.masterBpm ?? defaultBpm;
@@ -888,10 +1262,11 @@ function Canvas() {
     setMasterBpm(bpm);
     disposeAudioEngine(bpm);
     for (const [sourceId, source] of audio) retainAudioSource(sourceId, source);
-    lastSavedWorkspace.current = snapshot.hasUnsavedChanges ? null : JSON.stringify([bpm, storedSoundThings(nextNodes)]);
+    lastSavedWorkspace.current = snapshot.hasUnsavedChanges ? null
+      : snapshotKey({ masterBpm: bpm, soundThings: storedSoundThings(nextNodes), routing: canvasRouting(nextNodes) });
 
     setNodes(nextNodes);
-  }, [cancelLayout, history, makeNode, refreshHistoryControls, setNodes, setTarget]);
+  }, [cancelLayout, cancelMidiLearning, history, makeFilter, makeNode, refreshHistoryControls, setNodes, setTarget]);
 
   const addFiles = useCallback(async (files: FileList | File[], position: { x: number; y: number }) => {
     if (operationInProgress.current) return;
@@ -953,6 +1328,15 @@ function Canvas() {
       waveform: [], ...normalizePlaybackSettings({}, 0), mode: "empty", position: placeCard() });
     editNodes((current) => appendCard(current.map((card) => card.selected ? { ...card, selected: false } : card), { ...node, selected: true }));
   }, [makeNode, placeCard, editNodes]);
+
+  const addFilter = useCallback(() => {
+    if (operationInProgress.current) return;
+    const names = new Set(nodesRef.current.filter((node) => node.data.filter).map((node) => node.data.sourceName));
+    let index = 1;
+    while (names.has(`Filter ${index}`)) index += 1;
+    const card = makeFilter({ id: crypto.randomUUID(), name: `Filter ${index}`, position: placeCard(), settings: defaultFilter });
+    editNodes((current) => appendCard(current.map((node) => node.selected ? { ...node, selected: false } : node), { ...card, selected: true }));
+  }, [editNodes, makeFilter, placeCard]);
 
   const addRecording = useCallback(async (file: File) => {
     if (!beginOperation("Preparing recording…")) { setMessage("The recording is ready. Choose Add recorded take when the current operation finishes."); return false; }
@@ -1016,11 +1400,11 @@ function Canvas() {
   const saveProject = useCallback(async (cleanUnused = false) => {
     if (!beginOperation("Saving project…")) return;
     try {
-      const { soundThings: stored, masterBpm = defaultBpm } = readWorkspace();
+      const { soundThings: stored, masterBpm = defaultBpm, routing } = readWorkspace();
       const sources = await loadAudioSources([...referencedSourceIds(stored)]);
-      const project = await createProjectFile(stored, sources, masterBpm);
-      await saveWorkspace(stored, masterBpm);
-      lastSavedWorkspace.current = JSON.stringify([masterBpm, stored]);
+      const project = await createProjectFile(stored, sources, masterBpm, routing);
+      await saveWorkspace(stored, masterBpm, routing);
+      lastSavedWorkspace.current = snapshotKey({ masterBpm, soundThings: stored, routing });
       const url = URL.createObjectURL(project);
       const link = document.createElement("a");
       link.href = url;
@@ -1064,7 +1448,7 @@ function Canvas() {
   }, [beginOperation, finishOperation, history, readWorkspace]);
 
   const openProject = useCallback(async (file: File) => {
-    if (!beginOperation("Opening project…")) return;
+    if (captureActive.current || !beginOperation("Opening project…")) return;
     try {
       const project = await readProjectFile(file);
       const previous = readWorkspace();
@@ -1108,7 +1492,7 @@ function Canvas() {
       }
 
       const importedThings = project.soundThings.map((thing) => remapSources(thing, sourceIdMap));
-      const result = await replaceWorkspace({ soundThings: importedThings, hasUnsavedChanges: false, masterBpm: project.masterBpm }, previous, importedSources);
+      const result = await replaceWorkspace({ soundThings: importedThings, hasUnsavedChanges: false, masterBpm: project.masterBpm, routing: project.routing }, previous, importedSources);
       const resolvedAudio = new Map(Array.from(audio, ([id, source]) => [result.remappedIds.get(id)!, source]));
       applyWorkspace(result.current, resolvedAudio);
       setHasPreviousWorkspace(true);
@@ -1118,10 +1502,10 @@ function Canvas() {
     } finally {
       finishOperation();
     }
-  }, [applyWorkspace, beginOperation, finishOperation, readWorkspace]);
+  }, [applyWorkspace, beginOperation, captureActive, finishOperation, readWorkspace]);
 
   const restorePreviousWorkspace = useCallback(async () => {
-    if (!beginOperation("Restoring previous workspace…")) return;
+    if (captureActive.current || !beginOperation("Restoring previous workspace…")) return;
     try {
       const { previous } = await loadWorkspaces();
       if (!previous) {
@@ -1145,7 +1529,7 @@ function Canvas() {
     } finally {
       finishOperation();
     }
-  }, [applyWorkspace, beginOperation, finishOperation, readWorkspace]);
+  }, [applyWorkspace, beginOperation, captureActive, finishOperation, readWorkspace]);
 
   const onDrop = useCallback((event: DragEvent<HTMLDivElement>) => {
     event.preventDefault();
@@ -1176,19 +1560,19 @@ function Canvas() {
       <header className="topbar">
         <div className="brand">
           <span className="brand-symbol">s</span>
-          <div><strong>soundThing</strong><small>playable canvas · prototype 0.14.3</small></div>
+          <div><strong>soundThing</strong><small>playable canvas · prototype 0.21.0</small></div>
         </div>
         <div className="toolbar">
-          <label className="master-tempo">BPM <BpmInput label="Master BPM" value={masterBpm} disabled={busy !== null} onChange={(bpm) => {
-            if (bpm === undefined || bpm === masterBpmRef.current || operationInProgress.current) return;
+          <label className="master-tempo">BPM <BpmInput label="Master BPM" value={masterBpm} disabled={busy !== null || Boolean(loopCapture.status?.fixed)} onChange={(bpm) => {
+            if (bpm === undefined || bpm === masterBpmRef.current || operationInProgress.current || captureActive.current?.fixed) return;
             recordEdit();
             masterBpmRef.current = bpm;
             setMasterBpm(bpm);
             setMasterTempo(bpm);
           }} /></label>
-          <button className="toolbar-button" disabled={busy !== null} onClick={() => projectInput.current?.click()}>Open project</button>
+          <button className="toolbar-button" disabled={busy !== null || capturing} onClick={() => projectInput.current?.click()}>Open project</button>
           {hasPreviousWorkspace && (
-            <button className="toolbar-button" disabled={busy !== null} onClick={() => void restorePreviousWorkspace()}>
+            <button className="toolbar-button" disabled={busy !== null || capturing} onClick={() => void restorePreviousWorkspace()}>
               Restore previous workspace
             </button>
           )}
@@ -1205,11 +1589,12 @@ function Canvas() {
           />
           <button className="toolbar-button" disabled={busy !== null} onClick={openPicker}>＋ Import audio</button>
           <button className="toolbar-button" disabled={busy !== null} onClick={newCard}>New card</button>
+          <button className="toolbar-button" disabled={busy !== null} onClick={addFilter}>Add filter</button>
           <div className="history-controls" role="group" aria-label="Edit history">
             <button type="button" className="toolbar-button" title="Undo (Ctrl or Command + Z)" aria-label="Undo"
-              disabled={busy !== null || (historyControls !== "undo" && historyControls !== "both")} onClick={() => applyHistory("undo")}>↶</button>
+              disabled={busy !== null || capturing || (historyControls !== "undo" && historyControls !== "both")} onClick={() => applyHistory("undo")}>↶</button>
             <button type="button" className="toolbar-button" title="Redo (Ctrl + Y or Shift + Ctrl / Command + Z)" aria-label="Redo"
-              disabled={busy !== null || (historyControls !== "redo" && historyControls !== "both")} onClick={() => applyHistory("redo")}>↷</button>
+              disabled={busy !== null || capturing || (historyControls !== "redo" && historyControls !== "both")} onClick={() => applyHistory("redo")}>↷</button>
           </div>
           <RecordingControl disabled={busy !== null} onRecorded={addRecording} onError={setMessage} />
           <input
@@ -1246,7 +1631,8 @@ function Canvas() {
                   </select>
                 </>
               ) : <span role="status">No MIDI input</span>}
-              {midi.enabled && !receiverId && <span role="status">Select or arm an instrument</span>}
+              {midi.enabled && !receiverId && nodes.some((node) => node.data.instrument || node.data.rack)
+                && <span role="status">Select or arm an instrument</span>}
               {midi.error && <span role="status">{midi.error}</span>}
             </div>
           )}
@@ -1256,14 +1642,24 @@ function Canvas() {
       <section className="canvas-wrap" onDrop={onDrop} onDragOver={onDragOver}>
         <masterTempo.Provider value={masterBpm}>
           <instrumentRouting.Provider value={{ armedId: armed?.id ?? null, receiverId, midiInput: Boolean(midi.input) }}>
+            <routingControls.Provider value={routingValue}>
+            <loopCaptureContext.Provider value={captureValue}>
+            <loopMidiContext.Provider value={midiControls}>
             <ReactFlow
               inert={busy !== null}
               deleteKeyCode={busy === null ? "Backspace" : null}
               nodes={nodes}
-              edges={[]}
+              edges={edges}
+              isValidConnection={validConnection}
+              onConnect={(wire) => { if (validConnection(wire)) setOutput(wire.source, wire.target); }}
               nodeTypes={nodeTypes}
               onNodesChange={onNodesChange}
               onNodesDelete={(removed) => {
+                const active = captureActive.current;
+                for (const node of removed) cancelMidiLearning(node.id);
+                if (active && removed.some((node) => node.id === active.cardId || node.id === active.sourceCardId)) {
+                  cancelLoopCapture();
+                }
                   for (const node of removed) {
                     stopSoundThing(node.id);
                     stopDrumRack(node.id);
@@ -1283,6 +1679,9 @@ function Canvas() {
               <Controls position="bottom-right" />
               <MiniMap position="bottom-left" pannable zoomable nodeColor="#a78368" maskColor="rgba(12, 11, 10, 0.7)" />
             </ReactFlow>
+            </loopMidiContext.Provider>
+            </loopCaptureContext.Provider>
+            </routingControls.Provider>
           </instrumentRouting.Provider>
         </masterTempo.Provider>
         {nodes.length === 0 && (
@@ -1297,6 +1696,7 @@ function Canvas() {
       <footer className="statusbar">
         <span>{nodes.length} sound thing{nodes.length === 1 ? "" : "s"}</span>
         <span className="project-status" role="status">{busy ?? message}</span>
+        <MasterMeter />
         <StorageStatus />
       </footer>
     </main>

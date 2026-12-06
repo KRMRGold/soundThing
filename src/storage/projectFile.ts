@@ -4,6 +4,10 @@ import { defaultBpm, isBpm } from "../audio/tempo";
 import { isPadSample, maxDrumPads, padsPerPage, rackPadCount } from "../audio/drumRack";
 import { referencedSourceIds } from "./sourceReferences";
 import { isAudioRegion, maxParts } from "../audio/sampleEditing";
+import { isOverdubSource, isOverdubVersion, maxOverdubs } from "../audio/overdub";
+import { isLoopMidiBindings, loopMidiActions, midiTriggerKey, recordMidiActions } from "../audio/loopMidi";
+import { isBlankLoopSettings } from "../audio/loopRecordingSettings";
+import { validateRouting, type RoutingGraph } from "../audio/routing";
 import {
   normalizeStoredSoundThing,
   type AudioSourceRecord,
@@ -16,6 +20,10 @@ const INSTRUMENT_VERSION = 2;
 const TEMPO_VERSION = 3;
 const RACK_VERSION = 4;
 const SOURCE_SLOTS_VERSION = 5;
+const ROUTING_VERSION = 6;
+const OVERDUB_VERSION = 7;
+const LOOP_MIDI_VERSION = 8;
+const MIDI_RECORD_VERSION = 9;
 const MANIFEST_PATH = "manifest.json";
 
 type ProjectAudioSource = Omit<AudioSourceRecord, "blob" | "contentHash"> & {
@@ -24,17 +32,20 @@ type ProjectAudioSource = Omit<AudioSourceRecord, "blob" | "contentHash"> & {
 
 type ProjectManifest = {
   format: typeof PROJECT_FORMAT;
-  version: typeof SAMPLER_VERSION | typeof INSTRUMENT_VERSION | typeof TEMPO_VERSION | typeof RACK_VERSION | typeof SOURCE_SLOTS_VERSION;
+  version: typeof SAMPLER_VERSION | typeof INSTRUMENT_VERSION | typeof TEMPO_VERSION | typeof RACK_VERSION
+    | typeof SOURCE_SLOTS_VERSION | typeof ROUTING_VERSION | typeof OVERDUB_VERSION | typeof LOOP_MIDI_VERSION | typeof MIDI_RECORD_VERSION;
   createdAt: string;
   soundThings: StoredSoundThing[];
   audioSources: ProjectAudioSource[];
   masterBpm?: number;
+  routing?: RoutingGraph;
 };
 
 export type ImportedProject = {
   soundThings: StoredSoundThing[];
   audioSources: AudioSourceRecord[];
   masterBpm?: number;
+  routing?: RoutingGraph;
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -70,13 +81,29 @@ function validateSoundThings(value: unknown, version: ProjectManifest["version"]
     const tempo = version >= TEMPO_VERSION ? item.tempo : undefined;
     const rack = version >= RACK_VERSION && mode === "drumRack" ? item.rack : undefined;
     if (mode !== undefined && mode !== "sample" && mode !== "instrument" && !(version >= RACK_VERSION && mode === "drumRack")
-      && !(version === SOURCE_SLOTS_VERSION && mode === "empty")) {
+      && !(version >= SOURCE_SLOTS_VERSION && mode === "empty")) {
       throw new Error(`Sound thing ${index + 1} uses an unsupported mode.`);
     }
     if ((mode === "empty") !== (item.sourceId === "")) throw new Error(`Sound thing ${index + 1} has an invalid source.`);
-    if (item.parts !== undefined && (version !== SOURCE_SLOTS_VERSION || (mode !== undefined && mode !== "sample")
+    if (item.parts !== undefined && (version < SOURCE_SLOTS_VERSION || (mode !== undefined && mode !== "sample")
       || !Array.isArray(item.parts) || item.parts.length > maxParts || !item.parts.every(isAudioRegion))) {
       throw new Error(`Sound thing ${index + 1} has invalid combined regions.`);
+    }
+    if (item.overdubs !== undefined && (version < OVERDUB_VERSION || (mode !== undefined && mode !== "sample")
+      || !Array.isArray(item.overdubs) || item.overdubs.length > maxOverdubs || !item.overdubs.every(isOverdubVersion))) {
+      throw new Error(`Sound thing ${index + 1} has invalid overdub history.`);
+    }
+    const sample = mode === undefined || mode === "sample";
+    const midiRecord = mode === "empty" && version >= MIDI_RECORD_VERSION;
+    if (item.midiBindings !== undefined && (version < LOOP_MIDI_VERSION || (!sample && !midiRecord)
+      || !isLoopMidiBindings(item.midiBindings, midiRecord ? recordMidiActions : loopMidiActions))) {
+      throw new Error(`Sound thing ${index + 1} has invalid loop controls.`);
+    }
+    if (item.overdubSource !== undefined && (version < LOOP_MIDI_VERSION || !sample || !isOverdubSource(item.overdubSource))) {
+      throw new Error(`Sound thing ${index + 1} has invalid loop controls.`);
+    }
+    if (item.loopRecording !== undefined && (!midiRecord || !isBlankLoopSettings(item.loopRecording))) {
+      throw new Error(`Sound thing ${index + 1} has invalid loop recording settings.`);
     }
     if (mode === "instrument" && (!isRecord(instrument)
       || (instrument.hold !== "play-through" && instrument.hold !== "loop")
@@ -85,7 +112,8 @@ function validateSoundThings(value: unknown, version: ProjectManifest["version"]
     }
     if (tempo !== undefined && (!isRecord(tempo) || mode === "instrument" || mode === "drumRack" || !isBpm(tempo.originalBpm)
       || (tempo.sync !== "off" && tempo.sync !== "repitch")
-      || (tempo.quantize !== "none" && tempo.quantize !== "beat" && tempo.quantize !== "bar"))) {
+      || (tempo.quantize !== "none" && tempo.quantize !== "beat" && tempo.quantize !== "bar")
+      || (tempo.phaseBeat !== undefined && !Number.isFinite(tempo.phaseBeat)))) {
       throw new Error(`Sound thing ${index + 1} has invalid tempo settings.`);
     }
     if (mode === "drumRack" && (!isRecord(rack)
@@ -122,10 +150,15 @@ function validateSoundThings(value: unknown, version: ProjectManifest["version"]
   });
 }
 
+function validateRoutingForCards(value: unknown, cards: StoredSoundThing[]) {
+  return validateRouting(value, new Set(cards.filter((card) => card.sourceId).map((card) => card.id)), new Set(cards.map((card) => card.id)));
+}
+
 export async function createProjectFile(
   soundThings: StoredSoundThing[],
   availableSources: AudioSourceRecord[],
   masterBpm = defaultBpm,
+  routing?: RoutingGraph,
 ): Promise<Blob> {
   const usedSourceIds = referencedSourceIds(soundThings);
   const sources = availableSources.filter((source) => usedSourceIds.has(source.id));
@@ -154,16 +187,21 @@ export async function createProjectFile(
   }
 
   const normalized = soundThings.map(normalizeStoredSoundThing);
+  const graph = routing && (routing.filters.length || routing.routes.length) ? validateRoutingForCards(routing, normalized) : undefined;
   const hasTempo = masterBpm !== defaultBpm || normalized.some((thing) => thing.tempo);
   const hasRack = normalized.some((thing) => thing.mode === "drumRack");
   const hasSlots = normalized.some((thing) => thing.mode === "empty" || thing.parts || (thing.rack && (rackPadCount(thing.rack) !== padsPerPage || thing.rack.samples)));
+  const hasOverdubs = normalized.some((thing) => thing.overdubs);
+  const hasLoopControls = normalized.some((thing) => thing.midiBindings || thing.overdubSource);
+  const hasMidiRecord = normalized.some((thing) => thing.midiBindings?.record || thing.loopRecording);
   const manifest: ProjectManifest = {
     format: PROJECT_FORMAT,
-    version: hasSlots ? SOURCE_SLOTS_VERSION : hasRack ? RACK_VERSION : hasTempo ? TEMPO_VERSION : normalized.some((thing) => thing.mode === "instrument") ? INSTRUMENT_VERSION : SAMPLER_VERSION,
+    version: hasMidiRecord ? MIDI_RECORD_VERSION : hasLoopControls ? LOOP_MIDI_VERSION : hasOverdubs ? OVERDUB_VERSION : graph ? ROUTING_VERSION : hasSlots ? SOURCE_SLOTS_VERSION : hasRack ? RACK_VERSION : hasTempo ? TEMPO_VERSION : normalized.some((thing) => thing.mode === "instrument") ? INSTRUMENT_VERSION : SAMPLER_VERSION,
     createdAt: new Date().toISOString(),
     soundThings: normalized,
     audioSources,
-    ...((hasTempo || hasRack || hasSlots) && { masterBpm }),
+    ...((hasTempo || hasRack || hasSlots || graph || hasOverdubs || hasLoopControls) && { masterBpm }),
+    ...(graph && { routing: graph }),
   };
 
   archive[MANIFEST_PATH] = strToU8(JSON.stringify(manifest, null, 2));
@@ -193,7 +231,9 @@ export async function readProjectFile(file: File): Promise<ImportedProject> {
   if (!isRecord(parsed) || parsed.format !== PROJECT_FORMAT) {
     throw new Error("This is not a soundThing project file.");
   }
-  if (parsed.version !== SAMPLER_VERSION && parsed.version !== INSTRUMENT_VERSION && parsed.version !== TEMPO_VERSION && parsed.version !== RACK_VERSION && parsed.version !== SOURCE_SLOTS_VERSION) {
+  if (parsed.version !== SAMPLER_VERSION && parsed.version !== INSTRUMENT_VERSION && parsed.version !== TEMPO_VERSION && parsed.version !== RACK_VERSION
+    && parsed.version !== SOURCE_SLOTS_VERSION && parsed.version !== ROUTING_VERSION && parsed.version !== OVERDUB_VERSION
+    && parsed.version !== LOOP_MIDI_VERSION && parsed.version !== MIDI_RECORD_VERSION) {
     throw new Error(`This project uses an unsupported format version (${String(parsed.version)}).`);
   }
   if (parsed.version >= TEMPO_VERSION && !isBpm(parsed.masterBpm)) throw new Error("This project has an invalid master tempo.");
@@ -202,6 +242,10 @@ export async function readProjectFile(file: File): Promise<ImportedProject> {
   if (new Set(soundThings.map((thing) => thing.id)).size !== soundThings.length) {
     throw new Error("This project contains duplicate sound-thing IDs.");
   }
+  const bindings = soundThings.flatMap((thing) => Object.values(thing.midiBindings ?? {}).map(midiTriggerKey));
+  if (new Set(bindings).size !== bindings.length) throw new Error("This project contains duplicate loop MIDI bindings.");
+  const routing = parsed.version === ROUTING_VERSION || (parsed.version > ROUTING_VERSION && parsed.routing !== undefined)
+    ? validateRoutingForCards(parsed.routing, soundThings) : undefined;
   if (!Array.isArray(parsed.audioSources)) {
     throw new Error("The project manifest has no valid audio-source list.");
   }
@@ -244,5 +288,7 @@ export async function readProjectFile(file: File): Promise<ImportedProject> {
     throw new Error("One or more sound things refer to missing audio sources.");
   }
 
-  return { soundThings, audioSources, ...(parsed.version >= TEMPO_VERSION && { masterBpm: parsed.masterBpm as number }) };
+  return { soundThings, audioSources,
+    ...(parsed.version >= TEMPO_VERSION && { masterBpm: parsed.masterBpm as number }), ...(routing && { routing }),
+  };
 }

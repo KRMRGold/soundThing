@@ -3,6 +3,10 @@ import { normalizeInstrumentSettings, type InstrumentSettings } from "../audio/i
 import { isBpm, normalizeSampleTempo, type SampleTempo } from "../audio/tempo";
 import { normalizeDrumRack, type DrumRackSettings } from "../audio/drumRack";
 import { isAudioRegion, maxParts, type AudioRegion } from "../audio/sampleEditing";
+import { validateRouting, type RoutingGraph } from "../audio/routing";
+import { isOverdubSource, isOverdubVersion, maxOverdubs, type OverdubSource, type OverdubVersion } from "../audio/overdub";
+import { isLoopMidiBindings, loopMidiActions, recordMidiActions, type LoopMidiBindings } from "../audio/loopMidi";
+import { isBlankLoopSettings, type BlankLoopSettings } from "../audio/loopRecordingSettings";
 
 const DATABASE_NAME = "soundthing-workspace";
 const DATABASE_VERSION = 1;
@@ -39,12 +43,17 @@ export type StoredSoundThing = {
   tempo?: SampleTempo;
   rack?: DrumRackSettings;
   parts?: AudioRegion[];
+  overdubs?: OverdubVersion[];
+  overdubSource?: OverdubSource;
+  midiBindings?: LoopMidiBindings;
+  loopRecording?: BlankLoopSettings;
 };
 
 export type WorkspaceSnapshot = {
   soundThings: StoredSoundThing[];
   hasUnsavedChanges: boolean;
   masterBpm?: number;
+  routing?: RoutingGraph;
 };
 
 type WorkspaceRecord = WorkspaceSnapshot & { id: "current" | "previous"; savedAt: string };
@@ -56,7 +65,11 @@ export function normalizeStoredSoundThing(value: StoredSoundThing): StoredSoundT
   const sampleEnd = Math.min(Math.max(Number.isFinite(value.sampleEnd) ? value.sampleEnd : duration, sampleStart + minimumRegion), duration);
   const loopStart = Math.min(Math.max(Number.isFinite(value.loopStart) ? value.loopStart : sampleStart, sampleStart), sampleEnd - minimumRegion);
   const loopEnd = Math.min(Math.max(Number.isFinite(value.loopEnd) ? value.loopEnd : sampleEnd, loopStart + minimumRegion), sampleEnd);
-  const { rack, parts, ...fields } = value;
+  const { rack, parts, overdubs, overdubSource, midiBindings, loopRecording, ...fields } = value;
+  const sample = value.mode === undefined || value.mode === "sample";
+  const blank = value.mode === "empty";
+  const midiActions = blank ? recordMidiActions : loopMidiActions;
+  const versions = sample && Array.isArray(overdubs) ? overdubs.filter(isOverdubVersion).slice(-maxOverdubs) : [];
 
   return {
     ...fields,
@@ -68,6 +81,10 @@ export function normalizeStoredSoundThing(value: StoredSoundThing): StoredSoundT
     tempo: value.mode === "instrument" || value.mode === "drumRack" ? undefined : normalizeSampleTempo(value.tempo),
     ...(value.mode === "drumRack" && { rack: normalizeDrumRack(rack, sampleStart, sampleEnd) }),
     ...(Array.isArray(parts) && parts.length && { parts: parts.filter(isAudioRegion).slice(0, maxParts) }),
+    ...(versions.length > 0 && { overdubs: versions }),
+    ...(sample && isOverdubSource(overdubSource) && overdubSource !== "otherCards" && { overdubSource }),
+    ...((sample || blank) && isLoopMidiBindings(midiBindings, midiActions) && Object.keys(midiBindings).length > 0 && { midiBindings }),
+    ...(blank && isBlankLoopSettings(loopRecording) && { loopRecording }),
   };
 }
 
@@ -191,9 +208,9 @@ function putWorkspace(store: IDBObjectStore, id: WorkspaceRecord["id"], snapshot
   store.put({ ...snapshot, id, savedAt: new Date().toISOString() } satisfies WorkspaceRecord);
 }
 
-export function saveWorkspace(soundThings: StoredSoundThing[], masterBpm?: number): Promise<void> {
+export function saveWorkspace(soundThings: StoredSoundThing[], masterBpm?: number, routing?: RoutingGraph): Promise<void> {
   return transact(WORKSPACE_STORE, "readwrite", (transaction) => {
-    putWorkspace(transaction.objectStore(WORKSPACE_STORE), "current", { soundThings, hasUnsavedChanges: false, masterBpm });
+    putWorkspace(transaction.objectStore(WORKSPACE_STORE), "current", { soundThings, hasUnsavedChanges: false, masterBpm, routing });
   });
 }
 
@@ -246,6 +263,10 @@ export function loadWorkspaces() {
       soundThings: (record.soundThings ?? []).map(normalizeStoredSoundThing),
       hasUnsavedChanges: record.hasUnsavedChanges === true,
       masterBpm: isBpm(record.masterBpm) ? record.masterBpm : undefined,
+      ...(record.routing && {
+        routing: validateRouting(record.routing, new Set(record.soundThings.filter((card) => card.sourceId).map((card) => card.id)),
+          new Set(record.soundThings.map((card) => card.id))),
+      }),
     });
     return {
       current: current ? normalize(current) : { soundThings: [], hasUnsavedChanges: false },

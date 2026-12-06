@@ -74,21 +74,25 @@ export function isAudioRegion(value: unknown): value is AudioRegion {
     && (fadeOut === undefined || typeof fadeOut === "boolean");
 }
 
-export function encodeWave(channels: readonly Float32Array[], sampleRate: number): Blob {
-  const block = channels.length * 2;
+export function encodeWave(channels: readonly Float32Array[], sampleRate: number, preserveFloat = false): Blob {
+  const bytesPerSample = preserveFloat ? 4 : 2;
+  const block = channels.length * bytesPerSample;
   const frames = channels[0].length;
   const data = new ArrayBuffer(44 + frames * block);
   const header = new DataView(data);
   const ascii = (offset: number, text: string) => new Uint8Array(data, offset, text.length).set(new TextEncoder().encode(text));
   ascii(0, "RIFF"); header.setUint32(4, data.byteLength - 8, true);
   ascii(8, "WAVEfmt "); header.setUint32(16, 16, true);
-  header.setUint16(20, 1, true); header.setUint16(22, channels.length, true);
+  header.setUint16(20, preserveFloat ? 3 : 1, true); header.setUint16(22, channels.length, true);
   header.setUint32(24, sampleRate, true); header.setUint32(28, sampleRate * block, true);
-  header.setUint16(32, block, true); header.setUint16(34, 16, true);
+  header.setUint16(32, block, true); header.setUint16(34, bytesPerSample * 8, true);
   ascii(36, "data"); header.setUint32(40, data.byteLength - 44, true);
   for (let frame = 0; frame < frames; frame += 1) {
     for (let ch = 0; ch < channels.length; ch += 1) {
-      header.setInt16(44 + frame * block + ch * 2, Math.round(Math.max(-1, Math.min(1, channels[ch][frame])) * 32767), true);
+      const offset = 44 + frame * block + ch * bytesPerSample;
+      const sample = channels[ch][frame];
+      if (preserveFloat) header.setFloat32(offset, sample, true);
+      else header.setInt16(offset, Math.round(Math.max(-1, Math.min(1, sample)) * 32767), true);
     }
   }
   return new Blob([data], { type: "audio/wav" });

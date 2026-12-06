@@ -1,8 +1,8 @@
 # soundThing
 
-An instrument-centered music-making environment built around a spatial canvas of independently playable sound things.
+A playable multilooper built around a spatial canvas of independently playable sound things.
 
-**Current state** — prototype candidate 0.14.3 adds canvas undo and redo and inserts gaps inside sounds.
+**Current state** — prototype candidate 0.21.0 lets one MIDI button record the first loop and overdub more layers.
 
 ## Run locally
 
@@ -77,6 +77,42 @@ Repitch changes the loop's speed and pitch together. The card shows its original
 - Open **Insert silence** on a sample, instrument, or loaded drum pad under **Slices & pads**. Set the insertion time and gap length. A combined sample also lets you choose a join between regions. **Smooth cut** fades the audio right next to the gap to reduce clicks. The edit applies in place and can be undone.
 - Open **Record** and choose **SoundThing** to capture the app’s mix while you play. Choose **Microphone / audio input** for a connected input or **Shared audio** for a source offered by your browser. Those two modes can also include the SoundThing mix. **Stop recording** adds a playable card.
 
+## Record a live loop
+
+1. Choose **New card**, then open **Record loop**.
+2. Select **SoundThing mix** to capture what is playing, or **Mic / audio input** to record a new part while the current loops keep playing.
+3. Choose **Manual**, click **Start loop recording**, and finish with **Stop and loop**. For a synced take, choose **1**, **2**, **4**, or **8 bars** and click **Arm loop**. Recording starts on the next bar and finishes automatically.
+
+The same card begins looping as soon as SoundThing prepares the take. **Cancel take** leaves it blank. Undo restores the blank card after a successful recording. Fixed takes follow the master clock. You can save both kinds of recorded loop like any other sound card.
+
+For hands-free recording, open **MIDI Learn** inside **Record loop** and learn **Record** with a MIDI key, pad, or momentary CC button. In **Manual**, press once to start and again while recording to finish the loop. With a fixed bar count, press once to arm the take. SoundThing starts at the next bar and finishes automatically.
+
+Once the take starts looping, the same button becomes **Overdub**. Each press arms one pass at the next loop boundary. A mic take keeps **Mic / audio input** as its overdub source. A mix take defaults to **Other cards**. You can change it in **Overdub input**. Saved projects keep the binding, and undoing the first take restores the blank card's recording setup.
+
+## Overdub a loop
+
+1. Set a sample card to **Loop** and play it. Under **Overdub input**, choose a named sample, instrument, or drum rack to record just that card. **Other cards** captures the rest of the canvas together. **Mic / audio input** records a connected input.
+2. Click **Overdub**. Recording starts at the next pass through the loop and runs for one cycle. The new layer joins the loop when the take is ready. Card inputs capture audio before filter routing. If you delete the selected card during the take, the take is cancelled.
+3. Click **Undo overdub** to remove the latest layer while the loop keeps playing. Repeat to step back through earlier layers. The toolbar undo and redo can also reverse those edits in the current session.
+
+Saved projects keep the overdub history in archive format 7 or newer.
+
+## Control a loop with MIDI
+
+1. Set a sample card to **Loop**, open **MIDI Learn**, and enable MIDI if prompted.
+2. Click **Learn** beside **Play / Stop**, **Overdub**, or **Undo overdub**, then send a MIDI note or press a momentary MIDI CC button. Click **Clear** to remove a binding.
+3. Use the mapped controls from the selected MIDI input. **Overdub** uses the card's chosen **Overdub input**. Unmapped notes still reach the instrument or drum rack. The toolbar's MIDI channel filter applies to performance notes. Each loop mapping listens on its learned channel.
+
+Mappings and the chosen overdub input are saved with the project in archive format 8 or newer.
+
+## Route sound through a filter
+
+1. Choose **Add filter**. Drag a wire from the right edge of a sound card to the left edge of the filter, or choose the filter from the **Output** menu on the sound card.
+2. Choose low-pass, high-pass, or band-pass. Adjust **Cutoff** and **Resonance** while the sound plays. Use **Bypass** to hear the dry signal.
+3. Choose **Master** in the **Output** menu to remove the route. Several cards can feed the same filter. Each filter sends its output to the master.
+
+The **Master** meter in the footer shows the peak level. **Clip** lights when the signal reaches 0 dBFS and stays lit until you click it. If it lights again, lower the levels of sounds contributing to the overload.
+
 ## Project files and browser storage
 
 A `.soundthing` file is a ZIP-based project archive containing a versioned JSON manifest, the workspace layout and sound-thing sampler settings, and the audio assets used by the project. It is self-contained: moving the project file to another device does not require the original audio files or the browser's existing database.
@@ -89,7 +125,7 @@ Identical audio bytes share one stored copy. Each sound card keeps its own name,
 
 **Protect browser storage** asks the browser to keep the local copy. Clearing site data can still remove both workspace slots. Keep the downloaded `.soundthing` file somewhere safe.
 
-Sample-only projects without tempo settings use archive version 1. Instruments require version 2, tempo settings version 3, and drum racks version 4. Blank cards, combined regions, and racks with a custom pad count or dropped sounds use version 5 and open in SoundThing 0.14.0 or later.
+Sample-only projects without tempo settings use archive version 1. Instruments require version 2, tempo settings version 3, and drum racks version 4. Blank cards, combined regions, and racks with a custom pad count or dropped sounds use version 5 and open in SoundThing 0.14.0 or later. Projects with filter cards use version 6 and open in SoundThing 0.15.0 or later.
 
 ## Project documentation
 

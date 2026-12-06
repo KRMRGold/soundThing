@@ -3,7 +3,7 @@ export const minBpm = 20;
 export const maxBpm = 400;
 
 export type Quantize = "none" | "beat" | "bar";
-export type SampleTempo = { originalBpm: number; sync: "off" | "repitch"; quantize: Quantize };
+export type SampleTempo = { originalBpm: number; sync: "off" | "repitch"; quantize: Quantize; phaseBeat?: number };
 
 export function isBpm(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value >= minBpm && value <= maxBpm;
@@ -15,6 +15,7 @@ export function normalizeSampleTempo(value: Partial<SampleTempo> | undefined): S
     originalBpm: value.originalBpm,
     sync: value.sync === "repitch" ? "repitch" : "off",
     quantize: value.quantize === "beat" || value.quantize === "bar" ? value.quantize : "none",
+    ...(typeof value.phaseBeat === "number" && Number.isFinite(value.phaseBeat) && { phaseBeat: value.phaseBeat }),
   };
 }
 

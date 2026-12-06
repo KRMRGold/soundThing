@@ -1,7 +1,7 @@
-# Soundthing: Initial Design v0.1.4
+# Soundthing: Initial Design v0.1.5
 
 - **Artifact:** Initial design
-- **Version:** 0.1.4
+- **Version:** 0.1.5
 - **Status:** Living design document; prototype 0.3.0 accepted baseline; candidate 0.4.1 sampler changes user-confirmed as improved; candidate 0.5.0 canvas interaction changes implemented, verification pending
 - **Development workflow:** [Development State Machine Workflow v1.6.0](https://github.com/KRMRGold/Meta-Modules/blob/main/workflows/Development-State-Machine-Workflow.md)
 - **Workflow adoption:** Soundthing initially adopted workflow v1.6.0. It follows the current canonical version by default; this records the starting point, not a permanent version pin.
@@ -16,6 +16,16 @@ Sound things are self-contained, independently playable musical objects. Each so
 The canvas is the shared spatial workspace where sound things live. It provides a place to create, arrange, select, inspect, and interact with them; it is not itself the instrument, and it is not a conventional timeline. A sound thing remains an independent playable object wherever it is positioned on the canvas.
 
 The goal is not to recreate an existing DAW feature for feature. Soundthing draws inspiration from the immediacy of DJ stations and instruments, the creative depth and routing of Ableton Live and Reason, the sample-focused workflows of Renoise, and the sequencing and production flexibility of FL Studio. It should bring these ideas together in a spatial, approachable interface that is easy to begin using and reveals deeper capabilities as users need them.
+
+### Live-looping workflow
+
+SoundThing should feel like an instrument you can sit down and play. The core experience is a flexible multilooper. Record or bring in a sound, loop it, and build new layers while the rest keep playing. Let each loop use its own length and choose whether it plays freely or follows the shared clock. Add loops as the performance needs them, with practical limits guided by audio stability and available resources.
+
+Use DAW-style waveform editing, slicing, and effects when they help shape a loop during a session. Use the canvas to keep loops, instruments, and their connections within reach. Keep the basic record, play, and layer workflow quick, with deeper controls available as the session grows.
+
+The [KeyStep Pro](https://www.arturia.com/products/hybrid-synths/keystep-pro/overview) is a reference for hands-on sequencing. Independent MIDI and drum patterns, quick pattern changes, and scenes are directions to explore alongside audio looping.
+
+A good design check is whether a player can lay down a rhythm, bring in a second loop of a different length, play a part over both, and change one layer while the others keep going.
 
 ## 2. Workstation and Infinite Canvas
 

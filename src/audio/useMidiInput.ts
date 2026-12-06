@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { isAudioEngineRunning, resumeAudioEngine } from "./engine";
-import { parseMidiNote, type MidiNote } from "./midiMessages";
+import { parseMidiControlChange, parseMidiNote, type MidiNote } from "./midiMessages";
+import { midiTriggerKey, type MidiTrigger } from "./loopMidi";
 
-export function useMidiInput(onNote: (note: MidiNote) => void, releaseNotes: () => void) {
+export function useMidiInput(onNote: (note: MidiNote) => void, releaseNotes: () => void, onTrigger: (trigger: MidiTrigger) => boolean) {
   const [access, setAccess] = useState<MIDIAccess | null>(null);
   const [inputs, setInputs] = useState<MIDIInput[]>([]);
   const [selected, setSelected] = useState("");
@@ -77,17 +78,31 @@ export function useMidiInput(onNote: (note: MidiNote) => void, releaseNotes: () 
   useLayoutEffect(() => {
     if (!input) return;
     activeInputId.current = input.id;
+    const pressedControls = new Set<string>();
     input.onmidimessage = ({ data }) => {
       if (!data || input.state !== "connected") return;
       const note = parseMidiNote(data);
-      if (note && (channel === 0 || channel === note.channel)) onNote(note);
+      if (note) {
+        if (note.type === "on" && onTrigger({ type: "note", channel: note.channel, number: note.note })) return;
+        if (channel === 0 || channel === note.channel) onNote(note);
+        return;
+      }
+      const control = parseMidiControlChange(data);
+      if (!control) return;
+      const trigger = { type: "cc" as const, channel: control.channel, number: control.number };
+      const key = midiTriggerKey(trigger);
+      if (control.value < 64) pressedControls.delete(key);
+      else if (!pressedControls.has(key)) {
+        pressedControls.add(key);
+        onTrigger(trigger);
+      }
     };
     return () => {
       activeInputId.current = undefined;
       input.onmidimessage = null;
       releaseNotes();
     };
-  }, [channel, input, onNote, releaseNotes]);
+  }, [channel, input, onNote, onTrigger, releaseNotes]);
 
   return { enabled: access !== null, enable, pending, error, inputs, input, setSelected, channel, setChannel };
 }

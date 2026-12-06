@@ -1,9 +1,9 @@
 ---
 name: Soundthing Maintenance
 type: maintenance
-version: 0.2.14
+version: 0.2.21
 status: current
-project_version: 0.14.3
+project_version: 0.21.0
 design_document: ../Design-v0.1.0.md
 build_specification: ../build-spec.md
 workflow: https://github.com/KRMRGold/Meta-Modules/blob/main/workflows/Development-State-Machine-Workflow.md
@@ -27,11 +27,11 @@ The code and user-confirmed decisions establish what currently exists and what t
 | Repository branch | `main` |
 | Development base commit | `d08490f` |
 | Maintenance audit commit | `d09837d8c8077cb12c1ce4a6a7bf6956f546553b` |
-| App/package candidate | `0.14.3` |
+| App/package candidate | `0.21.0` |
 | Last accepted baseline | `0.3.0` |
 | Sampler candidate | `0.5.2` — automated M2 checks passed locally. Listening, normal use and exact hosted CI remain open. |
 | Canvas candidate | `0.6.1` — automated checks passed locally. Physical-mouse feel and exact hosted CI remain open. |
-| Project archive format | `soundthing-project` version `1` for samplers, `2` for instruments, `3` for tempo data, `4` for basic racks, `5` for blank cards, region lists or expanded rack data |
+| Project archive format | `soundthing-project` version `1` for samplers, `2` for instruments, `3` for tempo data, `4` for basic racks, `5` for blank cards, region lists or expanded rack data, `6` for filter cards and routing, `7` for overdub history, `8` for loop MIDI mappings and saved overdub inputs, `9` for blank-card recording settings and MIDI Record |
 | Current automated checks | TypeScript, Vitest, Vite production build and Playwright |
 | Behavioral test evidence | See [the latest test record](TEST_RECORD.md) |
 | CI for 0.5.1 | PASS — [Build run 47268944211](https://github.com/KRMRGold/soundThing/actions/runs/47268944211), exact commit `d08490f` |
@@ -54,6 +54,9 @@ The inspected default-branch tree contains these project files:
 | `src/cardLayout.ts` | Edge snapping, non-overlapping placement, and preserving offsets during group drags |
 | `src/components/SamplerWaveform.tsx` | Waveform zoom, pan, height, region selection, handles and playhead |
 | `src/audio/waveform.ts` | Draws signed PCM ranges or individual samples from existing decoded audio, with cached extrema for wide views |
+| `src/audio/routing.ts`, `src/audio/cardMixer.ts` | Routing validation and Web Audio card outputs, including filters and bypass |
+| `src/audio/masterMeter.ts`, `src/components/MasterMeter.tsx` | Stereo master sample peaks and latched clip indicator |
+| `src/audio/loopCapture.ts`, `src/audio/loopCapture.worklet.js`, `src/audio/overdub.ts` | PCM capture, frame-exact fixed takes, loop overdub mixing, and stream release on cancel |
 | `src/audio/engine.ts` | Decoded buffer registry, Tone.js transport for sound cards, note-voice factory, master output and disposal |
 | `src/audio/noteVoices.ts` | Native Web Audio voices with pitch, region, loop, gain envelope and polyphony control |
 | `src/audio/drumRack.ts`, `src/components/DrumRack.tsx` | Onset detection, slice markers and banked pads with dropped audio |
@@ -63,6 +66,7 @@ The inspected default-branch tree contains these project files:
 | `src/audio/tempo.ts`, `src/audio/syncedLoop.ts` | Shared phase and quantized launch math, plus native repitched loops and rate automation |
 | `src/components/TempoControls.tsx` | Master and original tempo fields, tap tempo, sync mode and quantized start |
 | `src/audio/useInstrumentPlayer.ts` | Routes computer keys and parsed MIDI notes to the current instrument and manages held notes |
+| `src/audio/loopMidi.ts`, `src/components/LoopMidiControl.tsx` | Loop transport and overdub bindings for a MIDI note or momentary CC input |
 | `src/audio/useMidiInput.ts`, `src/audio/midiMessages.ts` | Permission, input selection, device events, channel filtering and note-message decoding |
 | `src/components/InstrumentControls.tsx` | Root note, voice count, hold mode and collapsible envelope and velocity controls |
 | `src/audio/playback.ts` | Pure playback start, duration, and playhead calculations |
@@ -91,7 +95,7 @@ The [test record](TEST_RECORD.md) records the current sampler checks, M1 results
 - **Audio** — `engine.ts` manages decoded buffers by source ID, per-card `Tone.Player` instances and paused offsets. Instruments use the native note engine and share the decoded sources and Tone master output with sampler cards.
 - **Sampler math:** the engine normalizes settings and uses the pure `planPlayback` and `playheadAt` functions for source offsets, timing and loop wraps.
 - **Storage:** IndexedDB stores imported audio blobs and the current workspace. The portable project file is a ZIP archive containing `manifest.json` and referenced audio assets.
-- **Canvas/audio boundary:** React Flow edges are currently passed as an empty array. There is no audio-routing graph. Future audio, sync and modulation routing must be owned by an explicit application graph; React Flow edges should only render that graph.
+- **Canvas/audio boundary:** Sound outputs route directly to the master or through one filter. Card state owns the selected output and filter settings. React Flow edges render those routes. The Web Audio mixer connects every playback path to its card output. Filters accept multiple inputs and send the result to the master.
 - **Dependency direction:** the intended long-term separation is UI → application state → audio engine. The current implementation has not completed that separation; refactor incrementally and preserve behavior and persisted data.
 
 ### Direct dependencies
@@ -137,6 +141,7 @@ No additional runtime or test framework should be introduced without a concrete 
 - **Instrument** creates a selected card with the original source ID and region. Root note, voice count, hold mode, volume, envelope and velocity are independent per card.
 - One armed card takes priority. With no arm, one selected instrument receives notes. Changing receiver clears its predecessor's voices. Disarm, active-device disconnect, window blur and page hide clear held notes.
 - **Enable MIDI** requests input access on a click with SysEx disabled. The toolbar lists connected inputs, defaults to Omni and allows one-channel filtering. Computer keys cover C4–C5 and are ignored while editing fields or using modifier shortcuts. [Web MIDI API](https://www.w3.org/TR/webmidi/)
+- Loop cards learn **Play / Stop**, **Overdub**, and **Undo overdub** from the selected MIDI input. Note-on triggers reserve that note on its learned channel. Momentary CC triggers fire once as the value crosses into 64–127 and rearm below 64. The performance-note channel filter remains independent. SoundThing rejects conflicting loop assignments and leaves loop MIDI bindings off of duplicated cards. [MIDI Association message summary](https://midi.org/summary-of-midi-1-0-messages)
 - On reload SoundThing queries the browser's saved permission and reconnects only if it is granted. Audio resumes on an eligible page interaction. [Web Audio autoplay](https://developer.mozilla.org/en-US/docs/Web/API/Web_Audio_API/Best_practices#autoplay_policy)
 - **Play through** lets the selected region finish when the player releases a key. **Loop held** repeats the region and uses the configured envelope release on key-up.
 
@@ -224,7 +229,7 @@ Instrument settings persist the root note, polyphony, hold mode, attack, decay, 
 - Each project audio-source entry includes source metadata and an `archivePath`; the audio bytes are stored at that path.
 - The loader validates the archive, manifest, sound-thing fields, source metadata, archive paths, byte lengths and source references before returning an imported project.
 - Legacy sound things without sampler boundary fields default to the full source on load.
-- The loader reads versions 1–5. A missing master tempo in older files defaults to 120 BPM. Versions 4 and 5 validate rack settings and pad lists. Version 5 also validates the source references for dropped pad samples and the component regions used by combined cards.
+- The loader reads versions 1–9. A missing master tempo in older files defaults to 120 BPM. Versions 4 and up validate rack settings and pad lists. Versions 5 and up validate dropped pad and composite region sources. Versions 6 and up validate stored filter settings and single-output routes with existing destinations. Versions 7 and up carry overdub checkpoints and their audio. Versions 8 and up validate loop MIDI bindings and retain the selected overdub input. Version 9 also stores blank-card MIDI Record bindings and valid input and length settings. Exports use the earliest version that can represent their settings.
 
 ### Current project-open and storage behavior
 
@@ -319,18 +324,22 @@ The build spec maps its milestones to the design document's stages. The sequence
 | M6 | Sample-based instruments and live MIDI input | Implemented in 0.10.0 with computer-keyboard fallback and version 2 archives. Physical MIDI acceptance and hosted CI remain open. |
 | M7 | Master tempo and synchronization | 0.12.0 implements the shared grid, manual and tapped source BPM, quantized starts and repitch. Pitch-preserving stretch remains research. |
 | M8 | Slicing and drum racks | 0.14.0 adds draggable slice markers and drop targets for file audio and card regions. Rack size is configurable up to 92 pads in banks of 16. Real-loop and physical MIDI acceptance remain open. |
-| M9 | Audio/control graph, effects racks and routing | Planned: explicit typed graph, validated ports/edges, cycle rules, graph persistence, generated React Flow edges, modular filter/delay/reverb/distortion/compressor nodes and sidechain research/fallback. |
+| M9 | Audio/control graph, effects racks and routing | 0.15.0 adds the master peak meter and single-stage filter routing with generated wires, live bypass, undo and archive persistence. Filter chaining, additional effects, scope, sync and control ports, and sidechain work remain planned. |
 | M10 | Automation and LFOs | Planned: parameter registry, compatible control connections, tempo-locked looping automation patterns and LFO modulation. |
-| M11 | Recording, export, recovery and desktop evaluation | 0.14.0 captures master output, microphone or shared audio into cards. Offline graph export, recovery snapshots, recording individual cards and desktop evaluation remain open. |
+| M11 | Recording, export, recovery and desktop evaluation | 0.16.0 adds manual and fixed-bar live loop capture on blank cards. 0.17.0 adds one-pass overdubs with undo on playing loops. 0.18.0 adds single-card overdub inputs. 0.19.0 adds MIDI Learn for loop transport and overdubbing. Offline graph export, recovery snapshots, individual card outputs for the general recorder, and desktop evaluation remain open. |
 
 ## Recording and sample editing
 
 - Insert silence splits audio at a point or adds a gap between existing regions. It keeps preceding and following audio and shifts the following material by the gap length. Optional 3 ms fades apply at the join. Sample cards save the gap as an editable region in the existing archive format. Instruments and pads adopt rendered audio and retain their settings.
 - The open canvas holds 200 undo steps. History covers card layout, creation, deletion, playback settings, audio edits, pad assignments, and project tempo. A pointer drag is one step. Playback, selection, viewport changes and bank browsing are session controls. Saving keeps history available. Closing, reloading, or switching workspaces clears it.
 
-- Recording taps the live master output. The browser provides audio input and shared audio after the user chooses a source. The app can include those inputs in the take without sending them to the speakers.
+- Blank-card **Record loop** captures PCM from the master mix or a browser audio input. The input is left out of speaker monitoring during capture. One take can be active at a time. Manual recording stops on command or at two minutes. Fixed capture starts at the next bar and uses the chosen number of audio frames for 1, 2, 4 or 8 bars. Master BPM stays fixed during a fixed take. Playback joins the current clock phase once the sound is ready. The optional phase marker is saved with existing tempo settings. Older versions can still play the WAV.
+- Blank cards can learn **Record**. A second press finishes a running manual take. Fixed takes finish after the chosen length. Since 0.21.0, completing the first take moves the learned trigger to the same card's **Overdub** action. A mapped mic take keeps the mic as its overdub input. A mapped mix take uses the default **Other cards** input. Undoing the initial take restores the blank card's Record binding and recording settings. The completed card uses the existing sample MIDI settings in the project format.
+- **Overdub** starts at the playing region's next wrap and captures a single cycle from the microphone or the sum of other cards before filter routing. The rendered mix keeps the base region, rate, and tempo. A short phase-preserving crossfade swaps it into playback. **Undo overdub** swaps back to the previous mix. The workspace and archive retain up to 200 checkpoints per card. Each checkpoint uses a full audio source and counts toward storage. Destructive region edits such as combining or inserting silence operate on the current mix and clear its overdub stack as part of that undoable edit.
+- The overdub input picker also accepts a single named sample, instrument, or drum rack. It taps that card's audio before filter routing and supports cards that begin playing after the overdub is armed. If the input card is deleted during a take, capture is cancelled and the user chooses another input before starting again.
+- Toolbar recording taps the live master output. The browser provides audio input and shared audio after the user chooses a source. The app can include those inputs in the take without sending them to the speakers.
 - A combined card plays a rendered WAV with regions placed sequentially. Its ordered region list retains source IDs and sample times so editing and reopening work with the original audio. The render accepts up to 64 regions and ten minutes of total duration.
-- Confirm physical input and a browser-provided shared audio source during acceptance. The next planned milestone is M9 audio/control routing and effects.
+- Confirm physical input and a browser-provided shared audio source during acceptance. Use the live-looping design to prioritize future routing, capture, and performance work.
 
 ### Waveform performance backlog
 

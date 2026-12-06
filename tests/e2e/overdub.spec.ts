@@ -1,0 +1,194 @@
+import { expect, test, type Locator, type Page } from "@playwright/test";
+import { makeToneWav } from "../fixtures/audio";
+
+const button = (owner: Locator | Page, name: string) => owner.getByRole("button", { name, exact: true });
+
+async function importTone(page: Page, name: string, freq: number, seconds = 2) {
+  const picker = page.waitForEvent("filechooser");
+  await page.getByRole("button", { name: /import audio/i }).click();
+  await (await picker).setFiles({
+    name, mimeType: "audio/wav", buffer: Buffer.from(makeToneWav({ segments: [{ freq, seconds }] })),
+  });
+  const card = page.getByRole("article", { name, exact: true });
+  await card.getByRole("combobox", { name: "Mode" }).selectOption("loop");
+  return card;
+}
+
+async function bandLevels(page: Page, card: Locator) {
+  const id = await card.locator("..").getAttribute("data-id");
+  return page.evaluate((cardId) => {
+    const { analyser, context } = window.__soundthingTest!;
+    const levels = new Float32Array(analyser.frequencyBinCount);
+    analyser.getFloatFrequencyData(levels);
+    const band = (frequency: number) => {
+      const bin = Math.round(frequency * analyser.fftSize / context.sampleRate);
+      return Math.max(...levels.slice(bin - 2, bin + 3));
+    };
+    const { playing, synced } = window.__soundthingTest!.inspectEngine();
+    return {
+      base: band(440), layer: band(660), extra: band(880), repitched: band(220),
+      region: playing.find((voice) => voice.id === cardId)?.settings,
+      rate: synced.find((voice) => voice.id === cardId)?.rate,
+    };
+  }, id);
+}
+
+test("overdubs the selected card while a different backing card keeps playing", async ({ page }) => {
+  await page.goto("/");
+  const loop = await importTone(page, "target-loop.wav", 440);
+  const lead = await importTone(page, "lead.wav", 660);
+  const backing = await importTone(page, "backing.wav", 880);
+  const input = loop.getByRole("combobox", { name: "Overdub input" });
+  await expect(input.locator("option").filter({ hasText: "target-loop.wav" })).toHaveCount(0);
+  await input.selectOption({ label: "lead.wav" });
+  await button(loop, "Play").press("Enter");
+  await button(backing, "Play").press("Enter");
+  await expect.poll(async () => (await bandLevels(page, loop)).extra).toBeGreaterThan(-35);
+
+  await button(loop, "Overdub").press("Enter");
+  await expect(button(loop, "Cancel take")).toBeVisible();
+  await button(lead, "Play").press("Enter");
+  await expect(button(loop, "Undo overdub")).toBeVisible({ timeout: 6500 });
+  await expect(button(backing, "Pause")).toBeVisible();
+  await expect(input.locator("option:checked")).toHaveText("lead.wav");
+  await button(lead, "Stop").press("Enter");
+  await button(backing, "Stop").press("Enter");
+  await expect.poll(async () => {
+    const levels = await bandLevels(page, loop);
+    return levels.base > -35 && levels.layer > -43 && levels.extra < -55;
+  }).toBe(true);
+  await expect(button(loop, "Pause")).toBeVisible();
+
+  await button(loop, "Overdub").press("Enter");
+  await expect(button(loop, "Cancel take")).toBeVisible();
+  await button(lead, "Delete card").press("Enter");
+  await expect(input.locator("option:checked")).toHaveText("Input removed");
+  await expect(button(loop, "Overdub")).toBeDisabled();
+  await expect(button(loop, "Pause")).toBeVisible();
+  await button(loop, "Undo overdub").press("Enter");
+  await expect.poll(async () => (await bandLevels(page, loop)).layer).toBeLessThan(-55);
+  await expect(button(loop, "Undo overdub")).toHaveCount(0);
+});
+
+test("overdub keeps the base level, stacks one pass per press, and supports live undo and redo", async ({ page }) => {
+  await page.goto("/");
+  const loop = await importTone(page, "loop.wav", 440);
+  const layer = await importTone(page, "layer.wav", 660);
+  const extra = await importTone(page, "extra.wav", 880);
+  await expect(button(loop, "Overdub")).toBeDisabled();
+  await button(loop, "Play").press("Enter");
+  await expect.poll(async () => (await bandLevels(page, loop)).base).toBeGreaterThan(-35);
+  const before = await bandLevels(page, loop);
+
+  await button(layer, "Play").press("Enter");
+  await button(loop, "Overdub").press("Enter");
+  await expect(loop.getByText("Overdubbing…", { exact: true })).toBeVisible();
+  await expect(button(loop, "Undo overdub")).toBeVisible({ timeout: 6000 });
+  await button(layer, "Stop").press("Enter");
+  await expect.poll(async () => (await bandLevels(page, loop)).layer).toBeGreaterThan(-43);
+  const afterFirst = await bandLevels(page, loop);
+  expect(afterFirst.base).toBeCloseTo(before.base, 0);
+  expect(afterFirst.region).toEqual(before.region);
+  await expect(button(loop, "Pause")).toBeVisible();
+
+  await button(extra, "Play").press("Enter");
+  await button(loop, "Overdub").press("Enter");
+  await expect(loop.getByText("Overdubbing…", { exact: true })).toBeVisible();
+  await expect(button(loop, "Undo overdub")).toBeVisible({ timeout: 6000 });
+  await button(extra, "Stop").press("Enter");
+  await expect.poll(async () => (await bandLevels(page, loop)).extra).toBeGreaterThan(-43);
+
+  await button(loop, "Undo overdub").press("Enter");
+  await expect.poll(async () => {
+    const levels = await bandLevels(page, loop);
+    return levels.extra < -55 && levels.layer > -43;
+  }).toBe(true);
+  await button(loop, "Undo overdub").press("Enter");
+  await expect.poll(async () => (await bandLevels(page, loop)).layer).toBeLessThan(-55);
+  await expect(button(loop, "Pause")).toBeVisible();
+  await button(page, "Undo").press("Enter");
+  await expect.poll(async () => (await bandLevels(page, loop)).layer).toBeGreaterThan(-43);
+  await button(page, "Redo").press("Enter");
+  await expect.poll(async () => (await bandLevels(page, loop)).layer).toBeLessThan(-55);
+  await expect(button(loop, "Pause")).toBeVisible();
+});
+
+test("input overdub follows a repitched loop and retains last-pass undo when reopened", async ({ page }, testInfo) => {
+  await page.addInitScript(() => {
+    const context = new AudioContext();
+    const feed = context.createMediaStreamDestination();
+    const oscillator = context.createOscillator();
+    const level = context.createGain();
+    oscillator.frequency.value = 660;
+    level.gain.value = 0.15;
+    oscillator.connect(level).connect(feed);
+    oscillator.start();
+    Object.defineProperty(navigator.mediaDevices, "getUserMedia", {
+      value: async () => {
+        await context.resume();
+        return feed.stream;
+      },
+    });
+    Object.defineProperty(window, "overdubTrack", { value: feed.stream.getAudioTracks()[0] });
+  });
+  await page.goto("/");
+  const loop = await importTone(page, "repitch.wav", 440, 1.5);
+  await loop.getByText("Tempo", { exact: true }).click();
+  const originalBpm = loop.getByRole("spinbutton", { name: "Original BPM" });
+  await originalBpm.fill("240");
+  await originalBpm.press("Enter");
+  await loop.getByRole("combobox", { name: "Tempo sync" }).selectOption("repitch");
+  await loop.getByRole("combobox", { name: "Overdub input" }).selectOption("mic");
+  await button(loop, "Play").press("Enter");
+  await expect(button(loop, "Overdub")).toBeEnabled();
+  await button(loop, "Overdub").press("Enter");
+  await expect(loop.getByText("Overdubbing…", { exact: true })).toBeVisible({ timeout: 6000 });
+  expect((await bandLevels(page, loop)).layer).toBeLessThan(-55);
+  await expect(button(loop, "Undo overdub")).toBeVisible({ timeout: 7500 });
+  await expect.poll(async () => (await bandLevels(page, loop)).layer).toBeGreaterThan(-43);
+  const mix = await bandLevels(page, loop);
+  expect(mix.rate).toBe(0.5);
+  expect(mix.repitched).toBeGreaterThan(-35);
+  await expect(loop.getByText("LENGTH 1.50s", { exact: true })).toBeVisible();
+  expect(await page.evaluate(() => (window as unknown as { overdubTrack: MediaStreamTrack }).overdubTrack.readyState)).toBe("ended");
+
+  const saved = page.waitForEvent("download");
+  await button(page, "Save project").press("Enter");
+  const path = testInfo.outputPath("overdub.soundthing");
+  await (await saved).saveAs(path);
+  const context = await page.context().browser()!.newContext();
+  try {
+    const fresh = await context.newPage();
+    await fresh.goto(page.url());
+    const picker = fresh.waitForEvent("filechooser");
+    await button(fresh, "Open project").click();
+    await (await picker).setFiles(path);
+    const reopened = fresh.getByRole("article", { name: "repitch.wav", exact: true });
+    await expect(button(reopened, "Undo overdub")).toBeVisible();
+    await button(reopened, "Play").press("Enter");
+    await expect.poll(async () => (await bandLevels(fresh, reopened)).layer).toBeGreaterThan(-43);
+    await button(reopened, "Undo overdub").press("Enter");
+    await expect.poll(async () => (await bandLevels(fresh, reopened)).layer).toBeLessThan(-55);
+    expect((await bandLevels(fresh, reopened)).repitched).toBeGreaterThan(-35);
+    await expect(button(reopened, "Pause")).toBeVisible();
+  } finally {
+    await context.close();
+  }
+});
+
+test("a silent overdub adds no layer and stopping the loop cancels a pending take", async ({ page }) => {
+  await page.goto("/");
+  const loop = await importTone(page, "solo.wav", 440);
+  await button(loop, "Play").press("Enter");
+  await expect(button(loop, "Overdub")).toBeEnabled();
+  await button(loop, "Overdub").press("Enter");
+  await expect(page.getByText("No audio reached the overdub input.", { exact: true })).toBeVisible({ timeout: 6000 });
+  await expect(button(loop, "Undo overdub")).toHaveCount(0);
+  await expect(button(loop, "Pause")).toBeVisible();
+
+  await button(loop, "Overdub").press("Enter");
+  await expect(button(loop, "Cancel take")).toBeVisible();
+  await button(loop, "Stop").press("Enter");
+  await expect(button(loop, "Overdub")).toBeDisabled();
+  await expect(button(loop, "Cancel take")).toHaveCount(0);
+});

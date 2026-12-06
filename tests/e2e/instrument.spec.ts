@@ -73,6 +73,244 @@ async function send(page: Page, bytes: number[], id?: string) {
   await page.evaluate(({ bytes, id }) => window.midiTest.send(bytes, id), { bytes, id });
 }
 
+test("one MIDI button records and overdubs a loop without relearning", async ({ page }) => {
+  test.setTimeout(55_000);
+  await installMidi(page);
+  const instrument = await addInstrument(page);
+  await instrument.getByRole("combobox", { name: "Hold" }).selectOption("loop");
+  await instrument.getByRole("button", { name: "Arm", exact: true }).press("Enter");
+  const backing = page.getByRole("article", { name: "tone.wav", exact: true });
+  await backing.getByRole("combobox", { name: "Mode" }).selectOption("loop");
+  await backing.getByRole("button", { name: "Play", exact: true }).press("Enter");
+  await frequency(page, 440);
+  await page.getByRole("button", { name: "New card", exact: true }).click();
+  await page.getByRole("button", { name: "Fit View", exact: true }).click();
+  const blank = page.getByRole("article", { name: "Blank sound", exact: true });
+  await blank.getByText("Record loop", { exact: true }).click();
+  await blank.getByText("MIDI Learn", { exact: true }).click();
+  await blank.getByRole("button", { name: "Enable MIDI", exact: true }).click();
+  const learn = blank.getByRole("button", { name: "Learn Record", exact: true });
+  await learn.click();
+  await send(page, [0xB1, 44, 127]);
+  await expect(learn).toHaveText("Ch 2 · CC 44");
+  await expect(blank.getByRole("button", { name: "Start loop recording", exact: true })).toBeVisible();
+  await send(page, [0xB1, 44, 0]);
+  await send(page, [0xB1, 44, 127]);
+  await expect(blank.getByText("Recording loop…", { exact: true })).toBeVisible();
+  await send(page, [0xB1, 44, 110]);
+  await expect(blank.getByText("Recording loop…", { exact: true })).toBeVisible();
+  await page.waitForTimeout(250);
+  await send(page, [0xB1, 44, 0]);
+  await send(page, [0xB1, 44, 127]);
+
+  const take = page.getByRole("article", { name: "Recorded loop.wav", exact: true });
+  await expect(take.getByRole("button", { name: "Pause", exact: true })).toBeVisible();
+  await expect(backing.getByRole("button", { name: "Pause", exact: true })).toBeVisible();
+  await backing.getByRole("button", { name: "Stop", exact: true }).press("Enter");
+  await frequency(page, 440);
+  const overdub = take.getByRole("button", { name: "Overdub", exact: true });
+  const undoLayer = take.getByRole("button", { name: "Undo overdub", exact: true });
+  await expect(overdub).toBeEnabled();
+  await send(page, [0xB1, 44, 110]);
+  await expect(overdub).toBeEnabled();
+  await send(page, [0x90, 67, 127]);
+  await voices(page, 1);
+  await send(page, [0xB1, 44, 0]);
+  await send(page, [0xB1, 44, 127]);
+  await expect(undoLayer).toBeVisible({ timeout: 7500 });
+  await send(page, [0x80, 67, 0]);
+  await voices(page, 0);
+  const layerLevel = () => page.evaluate(() => {
+    const { analyser, context } = window.__soundthingTest!;
+    const spectrum = new Float32Array(analyser.frequencyBinCount);
+    analyser.getFloatFrequencyData(spectrum);
+    const bin = Math.round(659.25 * analyser.fftSize / context.sampleRate);
+    return Math.max(...spectrum.slice(bin - 2, bin + 3));
+  });
+  await expect.poll(layerLevel).toBeGreaterThan(-48);
+
+  await page.getByRole("button", { name: "Undo", exact: true }).press("Enter");
+  await expect.poll(layerLevel).toBeLessThan(-55);
+  await expect(take.getByRole("button", { name: "Pause", exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Undo", exact: true }).press("Enter");
+  await blank.getByText("Record loop", { exact: true }).press("Enter");
+  await blank.getByText("MIDI Learn", { exact: true }).press("Enter");
+  await expect(learn).toHaveText("Ch 2 · CC 44");
+});
+
+test("a saved blank-card MIDI binding arms a full fixed-bar microphone take after reopening", async ({ page }, testInfo) => {
+  test.setTimeout(50_000);
+  await installMidi(page);
+  await page.goto("/");
+  await page.getByRole("button", { name: "New card", exact: true }).click();
+  const bpm = page.getByRole("spinbutton", { name: "Master BPM" });
+  await bpm.fill("240");
+  await bpm.press("Enter");
+  const blank = page.getByRole("article", { name: "Blank sound", exact: true });
+  await blank.getByText("Record loop", { exact: true }).click();
+  await blank.getByRole("combobox", { name: "Loop input" }).selectOption("mic");
+  await blank.getByRole("combobox", { name: "Loop length" }).selectOption("1");
+  await blank.getByText("MIDI Learn", { exact: true }).click();
+  await blank.getByRole("button", { name: "Enable MIDI", exact: true }).click();
+  const learn = blank.getByRole("button", { name: "Learn Record", exact: true });
+  await learn.click();
+  await send(page, [0x92, 44, 100]);
+  await expect(learn).toHaveText("Ch 3 · Note 44");
+  const download = page.waitForEvent("download");
+  await page.getByRole("button", { name: "Save project", exact: true }).click();
+  const path = testInfo.outputPath("blank-midi-record.soundthing");
+  await (await download).saveAs(path);
+
+  const context = await page.context().browser()!.newContext();
+  try {
+    const fresh = await context.newPage();
+    await installMidi(fresh);
+    await fresh.addInitScript(() => {
+      Object.defineProperty(navigator.mediaDevices, "getUserMedia", {
+        value: async () => {
+          const context = new AudioContext();
+          const tone = context.createOscillator();
+          const gain = context.createGain();
+          const output = context.createMediaStreamDestination();
+          tone.frequency.value = 660;
+          gain.gain.value = 0.25;
+          tone.connect(gain).connect(output);
+          tone.start();
+          await context.resume();
+          return output.stream;
+        },
+      });
+    });
+    await fresh.goto(page.url());
+    const chooser = fresh.waitForEvent("filechooser");
+    await fresh.getByRole("button", { name: "Open project", exact: true }).click();
+    await (await chooser).setFiles(path);
+    const reopened = fresh.getByRole("article", { name: "Blank sound", exact: true });
+    await reopened.getByText("Record loop", { exact: true }).click();
+    await expect(reopened.getByRole("combobox", { name: "Loop input" })).toHaveValue("mic");
+    await expect(reopened.getByRole("combobox", { name: "Loop length" })).toHaveValue("1");
+    await reopened.getByText("MIDI Learn", { exact: true }).click();
+    await reopened.getByRole("button", { name: "Enable MIDI", exact: true }).click();
+    const recordBinding = reopened.getByRole("button", { name: "Learn Record", exact: true });
+    await expect(recordBinding).toBeEnabled();
+    await expect(recordBinding).toHaveText("Ch 3 · Note 44");
+    await send(fresh, [0x92, 44, 100]);
+    await expect(reopened.getByText("Recording loop…", { exact: true })).toBeVisible();
+    await send(fresh, [0x82, 44, 0]);
+    await send(fresh, [0x92, 44, 100]);
+    const take = fresh.getByRole("article", { name: "Recorded loop.wav", exact: true });
+    await expect(take.getByRole("button", { name: "Pause", exact: true })).toBeVisible();
+    await expect(take.getByText("LENGTH 1.00s", { exact: true })).toBeVisible();
+    await expect(take.getByText("Original 240 BPM", { exact: true })).toBeVisible();
+    await frequency(fresh, 660);
+    await expect(take.getByRole("combobox", { name: "Overdub input" })).toHaveValue("mic");
+    await take.getByText("MIDI Learn", { exact: true }).press("Enter");
+    await expect(take.getByRole("button", { name: "Learn Overdub", exact: true })).toHaveText("Ch 3 · Note 44");
+    await expect(take.getByRole("button", { name: "Overdub", exact: true })).toBeEnabled();
+    await send(fresh, [0x82, 44, 0]);
+    await send(fresh, [0x92, 44, 100]);
+    await expect(take.getByRole("button", { name: "Undo overdub", exact: true })).toBeVisible();
+  } finally {
+    await context.close();
+  }
+});
+
+test("learned MIDI buttons play, overdub, and undo a loop alongside instrument notes", async ({ page }, testInfo) => {
+  test.setTimeout(55_000);
+  await installMidi(page);
+  const instrument = await addInstrument(page);
+  await instrument.getByRole("combobox", { name: "Hold" }).selectOption("loop");
+  await instrument.getByRole("button", { name: "Arm", exact: true }).click();
+  const loop = page.getByRole("article", { name: "tone.wav", exact: true });
+  const button = (name: string) => loop.getByRole("button", { name, exact: true });
+  await loop.getByRole("combobox", { name: "Mode" }).selectOption("loop");
+  await loop.getByRole("combobox", { name: "Overdub input" }).selectOption({ label: "Instrument · tone.wav" });
+  await loop.getByText("MIDI Learn", { exact: true }).click();
+  await button("Enable MIDI").click();
+  await expect(page.getByRole("combobox", { name: "MIDI input" })).toHaveValue("main");
+  await page.getByRole("combobox", { name: "MIDI channel" }).selectOption("1");
+
+  await button("Learn Play / Stop").click();
+  await send(page, [0xB1, 42, 127]);
+  await expect(button("Learn Play / Stop")).toHaveText("Ch 2 · CC 42");
+  await expect(button("Play")).toBeVisible();
+  await send(page, [0xB1, 42, 0]);
+  await button("Learn Overdub").click();
+  await send(page, [0x90, 40, 100]);
+  await expect(button("Learn Overdub")).toHaveText("Ch 1 · Note 40");
+  await send(page, [0x80, 40, 0]);
+  await button("Learn Undo overdub").click();
+  await send(page, [0xB1, 43, 127]);
+  await expect(button("Learn Undo overdub")).toHaveText("Ch 2 · CC 43");
+  await send(page, [0xB1, 43, 0]);
+  await voices(page, 0);
+  await send(page, [0xB1, 42, 127], "spare");
+  await expect(button("Play")).toBeVisible();
+
+  await send(page, [0xB1, 42, 127]);
+  await expect(button("Pause")).toBeVisible();
+  await send(page, [0xB1, 42, 110]);
+  await expect(button("Pause")).toBeVisible();
+  await send(page, [0xB1, 42, 0]);
+  await send(page, [0x90, 40, 100]);
+  await expect(loop.getByText("Overdubbing…", { exact: true })).toBeVisible();
+  await voices(page, 0);
+  await send(page, [0x90, 67, 110]);
+  await voices(page, 1);
+  await expect(button("Undo overdub")).toBeVisible({ timeout: 6500 });
+  await send(page, [0x80, 67, 0]);
+  await voices(page, 0);
+
+  const layerLevel = (target: Page) => target.evaluate(() => {
+    const { analyser, context } = window.__soundthingTest!;
+    const spectrum = new Float32Array(analyser.frequencyBinCount);
+    analyser.getFloatFrequencyData(spectrum);
+    const center = Math.round(659.25 * analyser.fftSize / context.sampleRate);
+    return Math.max(...spectrum.slice(center - 2, center + 3));
+  });
+  await expect.poll(() => layerLevel(page)).toBeGreaterThan(-48);
+
+  const download = page.waitForEvent("download");
+  await page.getByRole("button", { name: "Save project", exact: true }).click();
+  const path = testInfo.outputPath("midi-loop.soundthing");
+  await (await download).saveAs(path);
+  await send(page, [0xB1, 43, 127]);
+  await expect(button("Undo overdub")).toHaveCount(0);
+  await expect(button("Pause")).toBeVisible();
+  await send(page, [0xB1, 42, 127]);
+  await expect(button("Play")).toBeVisible();
+
+  const context = await page.context().browser()!.newContext();
+  try {
+    const fresh = await context.newPage();
+    await installMidi(fresh);
+    await fresh.goto(page.url());
+    const chooser = fresh.waitForEvent("filechooser");
+    await fresh.getByRole("button", { name: "Open project", exact: true }).click();
+    await (await chooser).setFiles(path);
+    const reopened = fresh.getByRole("article", { name: "tone.wav", exact: true });
+    await expect(reopened.getByRole("combobox", { name: "Overdub input" }).locator("option:checked"))
+      .toHaveText("Instrument · tone.wav");
+    await reopened.getByText("MIDI Learn", { exact: true }).click();
+    await reopened.getByRole("button", { name: "Enable MIDI", exact: true }).click();
+    const learnedOverdub = reopened.getByRole("button", { name: "Learn Overdub", exact: true });
+    await expect(learnedOverdub).toHaveText("Ch 1 · Note 40");
+    await expect(learnedOverdub).toBeEnabled();
+    await send(fresh, [0xB1, 42, 127]);
+    await expect(reopened.getByRole("button", { name: "Pause", exact: true })).toBeVisible();
+    await expect.poll(() => layerLevel(fresh)).toBeGreaterThan(-48);
+    await send(fresh, [0xB1, 43, 127]);
+    await expect.poll(() => layerLevel(fresh)).toBeLessThan(-55);
+    await expect(reopened.getByRole("button", { name: "Pause", exact: true })).toBeVisible();
+    await reopened.getByRole("button", { name: "Clear Play / Stop binding", exact: true }).click();
+    await send(fresh, [0xB1, 42, 0]);
+    await send(fresh, [0xB1, 42, 127]);
+    await expect(reopened.getByRole("button", { name: "Pause", exact: true })).toBeVisible();
+  } finally {
+    await context.close();
+  }
+});
+
 test("a saved browser MIDI grant reconnects after reload without asking again", async ({ page }) => {
   await installMidi(page, true);
   const card = await addInstrument(page);

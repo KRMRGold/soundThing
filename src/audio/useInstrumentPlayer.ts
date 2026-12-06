@@ -8,6 +8,7 @@ type Bank = ReturnType<typeof createNoteVoiceBank>;
 type Press = { released: boolean; voice?: ReturnType<Bank["noteOn"]> };
 
 export type InstrumentTarget = {
+  id: string;
   sourceId: string;
   sampleStart: number;
   sampleEnd: number;
@@ -71,7 +72,7 @@ export function useInstrumentPlayer(busy: RefObject<boolean>, onError: (message:
         bank.current ??= createNoteVoiceBank(current.sourceId, {
           ...instrument, loop: instrument.hold === "loop",
           sampleStart: current.sampleStart, sampleEnd: current.sampleEnd, volumeDb: current.volumeDb,
-        });
+        }, current.id);
         press.voice = bank.current.noteOn(note, 1 - instrument.velocitySensitivity * (1 - velocity));
       } catch (error) {
         onError(error instanceof Error ? error.message : "The instrument could not play.");

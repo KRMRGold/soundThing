@@ -57,9 +57,9 @@ test("round-trips instrument settings in version 2 with shared sampler audio", a
   delete manifest.soundThings[1].instrument.attack;
   contents["manifest.json"] = strToU8(JSON.stringify(manifest));
   await expect(readProjectFile(new File([zipSync(contents)], "incomplete.soundthing"))).rejects.toThrow("invalid instrument settings");
-  manifest.version = 6;
+  manifest.version = 10;
   contents["manifest.json"] = strToU8(JSON.stringify(manifest));
-  await expect(readProjectFile(new File([zipSync(contents)], "unsupported.soundthing"))).rejects.toThrow("unsupported format version (6)");
+  await expect(readProjectFile(new File([zipSync(contents)], "unsupported.soundthing"))).rejects.toThrow("unsupported format version (10)");
 });
 
 test("round-trips master and original tempo plus sync behavior in format 3", async () => {
@@ -95,6 +95,98 @@ test("rejects exports with a missing source", async () => {
   await expect(createProjectFile([thing], [])).rejects.toThrow("missing its audio source");
 });
 
+test("format 7 includes everything needed to undo overdubs and retains filter routing", async () => {
+  const base = { ...source, id: "base" };
+  const region = { ...source, id: "region" };
+  const mix = { ...thing, overdubs: [{ sourceId: base.id, parts: [{ sourceId: region.id, name: region.name, start: 0, end: 1 }] }] };
+  const routing = {
+    filters: [{ id: "filter", name: "Filter", position: { x: 150, y: 20 },
+      settings: { type: "lowpass" as const, cutoff: 700, resonance: 1, bypass: false } }],
+    routes: [{ soundId: thing.id, filterId: "filter" }],
+  };
+  await expect(createProjectFile([mix], [source, base])).rejects.toThrow("missing its audio source");
+  const archive = await createProjectFile([mix], [source, base, region], 120, routing);
+  const contents = unzipSync(new Uint8Array(await archive.arrayBuffer()));
+  const manifest = JSON.parse(strFromU8(contents["manifest.json"]));
+  expect(manifest.version).toBe(7);
+  const reopened = await readProjectFile(new File([archive], "overdub.soundthing"));
+  expect(reopened).toMatchObject({ soundThings: [mix], routing });
+  expect(reopened.audioSources.map(({ id }) => id)).toEqual([source.id, base.id, region.id]);
+
+  manifest.soundThings[0].overdubs[0].sourceId = "";
+  contents["manifest.json"] = strToU8(JSON.stringify(manifest));
+  await expect(readProjectFile(new File([zipSync(contents)], "invalid-overdub.soundthing"))).rejects.toThrow("invalid overdub history");
+});
+
 test("rejects a file that is not a ZIP project archive", async () => {
   await expect(readProjectFile(new File(["invalid"], "test.soundthing"))).rejects.toThrow("not a valid soundThing project archive");
+});
+
+test("format 8 restores MIDI bindings and a saved overdub source, and rejects conflicting bindings", async () => {
+  const loop = {
+    ...thing,
+    overdubSource: "card:lead" as const,
+    midiBindings: { playStop: { type: "cc" as const, channel: 2, number: 42 } },
+  };
+  const lead = { ...thing, id: "lead" };
+  const archive = await createProjectFile([loop, lead], [source]);
+  const contents = unzipSync(new Uint8Array(await archive.arrayBuffer()));
+  const manifest = JSON.parse(strFromU8(contents["manifest.json"]));
+  expect(manifest.version).toBe(8);
+  expect(await readProjectFile(new File([archive], "mapped.soundthing"))).toMatchObject({ soundThings: [loop, lead] });
+
+  manifest.soundThings[1].midiBindings = loop.midiBindings;
+  contents["manifest.json"] = strToU8(JSON.stringify(manifest));
+  await expect(readProjectFile(new File([zipSync(contents)], "conflicting.soundthing")))
+    .rejects.toThrow("duplicate loop MIDI bindings");
+  manifest.soundThings[1].midiBindings.playStop.channel = 0;
+  contents["manifest.json"] = strToU8(JSON.stringify(manifest));
+  await expect(readProjectFile(new File([zipSync(contents)], "invalid.soundthing"))).rejects.toThrow("invalid loop controls");
+});
+
+test("format 9 restores blank-card recording settings and MIDI Record bindings", async () => {
+  const blank = {
+    ...thing, id: "blank", sourceId: "", sourceName: "Blank sound", mode: "empty" as const, loop: false,
+    loopRecording: { source: "mic" as const, bars: 4 as const },
+    midiBindings: { record: { type: "note" as const, channel: 3, number: 55 } },
+  };
+  const archive = await createProjectFile([blank, thing], [source]);
+  const contents = unzipSync(new Uint8Array(await archive.arrayBuffer()));
+  const manifest = JSON.parse(strFromU8(contents["manifest.json"]));
+  expect(manifest.version).toBe(9);
+  expect(await readProjectFile(new File([archive], "record.soundthing"))).toMatchObject({ soundThings: [blank, thing] });
+
+  manifest.soundThings[0].loopRecording.bars = 3;
+  contents["manifest.json"] = strToU8(JSON.stringify(manifest));
+  await expect(readProjectFile(new File([zipSync(contents)], "invalid-length.soundthing")))
+    .rejects.toThrow("invalid loop recording settings");
+  manifest.soundThings[0].loopRecording.bars = 4;
+  manifest.soundThings[1].midiBindings = blank.midiBindings;
+  contents["manifest.json"] = strToU8(JSON.stringify(manifest));
+  await expect(readProjectFile(new File([zipSync(contents)], "invalid-record-binding.soundthing")))
+    .rejects.toThrow("invalid loop controls");
+});
+
+test("format 6 round-trips filter routing and rejects duplicate or missing destinations", async () => {
+  const blank = { ...thing, id: "blank", sourceId: "", sourceName: "Blank sound", mode: "empty" as const };
+  const combined = { ...thing, parts: [{ sourceId: source.id, name: source.name, start: 0, end: 1 }] };
+  const routing = {
+    filters: [{ id: "filter-id", name: "Filter 1", position: { x: 150, y: 20 },
+      settings: { type: "bandpass" as const, cutoff: 700, resonance: 1, bypass: true } }],
+    routes: [{ soundId: thing.id, filterId: "filter-id" }],
+  };
+  const archive = await createProjectFile([combined, blank], [source], 110, routing);
+  const contents = unzipSync(new Uint8Array(await archive.arrayBuffer()));
+  const manifest = JSON.parse(strFromU8(contents["manifest.json"]));
+  expect(manifest.version).toBe(6);
+  expect(await readProjectFile(new File([archive], "routing.soundthing")))
+    .toMatchObject({ soundThings: [combined, blank], masterBpm: 110, routing });
+  manifest.routing.routes.push({ soundId: thing.id, filterId: "filter-id" });
+  contents["manifest.json"] = strToU8(JSON.stringify(manifest));
+  await expect(readProjectFile(new File([zipSync(contents)], "duplicate-route.soundthing")))
+    .rejects.toThrow("invalid audio connection");
+  manifest.routing.routes = [{ soundId: thing.id, filterId: "missing" }];
+  contents["manifest.json"] = strToU8(JSON.stringify(manifest));
+  await expect(readProjectFile(new File([zipSync(contents)], "missing-filter.soundthing")))
+    .rejects.toThrow("invalid audio connection");
 });

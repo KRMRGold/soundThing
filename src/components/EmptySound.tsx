@@ -1,13 +1,17 @@
-import { useRef, useState, type PointerEvent } from "react";
+import { useContext, useRef, useState, type PointerEvent } from "react";
 import { waveShapes, type WaveShape } from "../audio/sampleEditing";
+
+import LoopCaptureControl, { type LoopCaptureControlProps } from "./LoopCaptureControl";
+import { loopCaptureContext } from "./loopCaptureContext";
 
 const points = 512;
 
-export default function EmptySound({ onFile, onGenerate }: {
+export default function EmptySound({ onFile, onGenerate, ...recording }: LoopCaptureControlProps & {
   onFile: (file: File) => void;
   onGenerate: (shape: WaveShape, drawing: Float32Array, seconds: number, frequency: number) => void;
 }) {
   const picker = useRef<HTMLInputElement>(null);
+  const { status } = useContext(loopCaptureContext);
   const [shape, setShape] = useState<WaveShape>("Sine");
   const [seconds, setSeconds] = useState("1");
   const [frequency, setFrequency] = useState("261.63");
@@ -37,12 +41,14 @@ export default function EmptySound({ onFile, onGenerate }: {
   }
 
   return <div className="empty-sound nodrag nopan nowheel">
+    {status?.cardId === recording.id ? <LoopCaptureControl {...recording} /> : <>
     <input type="file" hidden ref={picker} accept="audio/*,.wav,.mp3,.ogg,.flac,.m4a,.aiff" onChange={(event) => {
       const file = event.target.files?.[0];
       if (file) onFile(file);
       event.target.value = "";
     }} />
     <button type="button" className="card-action load-sound" onClick={() => picker.current?.click()}>Drop audio or browse</button>
+    <LoopCaptureControl {...recording} />
     <details>
       <summary>Generate sound</summary>
       <div className="source-options">
@@ -68,5 +74,6 @@ export default function EmptySound({ onFile, onGenerate }: {
         {shape === "Draw" && <button type="button" className="card-action" onClick={() => setDrawing(new Float32Array(points))}>Clear drawing</button>}
       </div>
     </details>
+    </>}
   </div>;
 }

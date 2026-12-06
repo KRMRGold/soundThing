@@ -12,3 +12,10 @@ export function parseMidiNote(data: Uint8Array): MidiNote | null {
   if ((command !== 8 && command !== 9) || note > 127 || velocity > 127) return null;
   return { channel: (status & 15) + 1, note, velocity: velocity / 127, type: command === 9 && velocity > 0 ? "on" : "off" };
 }
+
+export function parseMidiControlChange(data: Uint8Array) {
+  if (data.length !== 3) return null;
+  const [status, number, value] = data;
+  if (status >> 4 !== 0xB || number > 119 || value > 127) return null;
+  return { channel: (status & 15) + 1, number, value };
+}
