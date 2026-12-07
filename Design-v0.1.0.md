@@ -1,7 +1,7 @@
-# Soundthing: Initial Design v0.2.0
+# Soundthing: Initial Design v0.2.1
 
 - **Artifact:** Initial design
-- **Version:** 0.2.0
+- **Version:** 0.2.1
 - **Status:** Living design document; prototype 0.3.0 accepted baseline; candidate 0.4.1 sampler changes user-confirmed as improved; candidate 0.5.0 canvas interaction changes implemented, verification pending
 - **Development workflow:** [Development State Machine Workflow v1.6.0](https://github.com/KRMRGold/Meta-Modules/blob/main/workflows/Development-State-Machine-Workflow.md)
 - **Workflow adoption:** Soundthing initially adopted workflow v1.6.0. It follows the current canonical version by default; this records the starting point, not a permanent version pin.
@@ -78,6 +78,12 @@ A sound source can be used in different ways:
 These are different uses of audio, not necessarily separate foundational instrument types. Optional effects, plugins, and specialized processing can extend them.
 
 The initial design should establish a useful sampler and source-management foundation before expanding into more complex instrument types.
+
+### Future reverse playback
+
+Provide a directly accessible Reverse toggle on applicable sound cards, initially sample cards, for non-destructive backward playback of the selected audio region in both One-Shot and Loop modes. Evaluate support for note-triggered instruments and individual drum pads as their playback models permit.
+
+Playback direction belongs to the individual card or pad, not the shared audio source. Preserve independent forward/reverse variants, correct region boundaries and playhead direction, and direction settings across undo/redo and project save/open. Older projects default to forward playback. Evaluate direction changes during playback for predictable behavior and audible discontinuities; do not require the later hardware-style UI redesign before implementing reverse playback.
 
 ## 5. Transformations, Variations, and Independent Objects
 
@@ -383,6 +389,8 @@ These foundation checks are complete in the user's tested browser environment. C
 - Keep shared audio sources and each sound thing's sampler settings independent.
 - Verify pause/resume, stop, playback-rate changes, loop boundaries derived from the selected region, and simultaneous players; repair stale callbacks and cleanup issues found during testing.
 - Keep React Flow as the visual canvas only; sampler and audio state remain in the audio/application layers.
+
+**Future sampler enhancement (outside candidate 0.4.1):** Add non-destructive reverse playback as described in Section 4, when compatible with the current playback and persistence foundation. Verify one-shot and loop boundaries, playhead direction, shared-source independence and save/open behavior.
 
 ### Candidate 0.5.0 — Canvas selection and navigation
 
