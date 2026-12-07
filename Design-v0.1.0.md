@@ -1,7 +1,7 @@
-# Soundthing: Initial Design v0.1.5
+# Soundthing: Initial Design v0.2.0
 
 - **Artifact:** Initial design
-- **Version:** 0.1.5
+- **Version:** 0.2.0
 - **Status:** Living design document; prototype 0.3.0 accepted baseline; candidate 0.4.1 sampler changes user-confirmed as improved; candidate 0.5.0 canvas interaction changes implemented, verification pending
 - **Development workflow:** [Development State Machine Workflow v1.6.0](https://github.com/KRMRGold/Meta-Modules/blob/main/workflows/Development-State-Machine-Workflow.md)
 - **Workflow adoption:** Soundthing initially adopted workflow v1.6.0. It follows the current canonical version by default; this records the starting point, not a permanent version pin.
@@ -51,6 +51,14 @@ A newly created sound thing can be used as an instrument, a loop, or another kin
 Examples include a looping sample, a sample played as a pitched instrument through MIDI, a sliced sample mapped to drum pads, a waveform-based instrument, or a recorded/live-looped sound.
 
 A sound thing has its own identity, playback behavior, controls, and configuration. Multiple sound things can reference one shared audio source while keeping their own independent settings.
+
+### Future instrument-style card presentation
+
+- Favor compact, approximately square sound cards that feel like playable hardware instruments or modular rack units rather than long forms.
+- Keep important performance controls visible and directly accessible; use rotary knobs instead of sliders where they suit the parameter, while retaining readable values, precise input and accessible keyboard operation. Keep waveform editing and other controls in the form best suited to their purpose.
+- Aim for consistent visual and interaction conventions across sample cards, instruments, drum racks and effects. Use expandable detail for secondary or advanced controls rather than crowding the main surface.
+- Functionality and reliable audio behavior come first. Defer the comprehensive card redesign until the main instrument capabilities and controls are sufficiently mature. Keep parameter values, ranges, units and audio behavior independent of their presentation so the later redesign can reuse existing functionality without rewriting the audio engine.
+- Exact dimensions, appearance, and control arrangements remain open for experimentation. Reason's hardware-inspired racks and physical samplers are useful visual/interaction references, not requirements for copying their layouts.
 
 ## 4. Audio Sources and Sampler Foundation
 
@@ -119,6 +127,19 @@ Automation and LFOs are also part of the creative system:
 The aim is to make these capabilities composable and visually understandable without forcing new users to confront a complex modular system immediately. Basic sound things should work on their own; racks, wires, automation, and modulation can be introduced progressively when the user wants more control.
 
 Third-party plugin support, including VST compatibility, is a possible future capability. Its feasibility depends on the selected runtime and audio architecture, so it is not an established requirement for the first prototype.
+
+### Future convolution reverb
+
+If SoundThing develops its own reverb device, prefer convolution reverb as the initial reverb approach. An impulse response (IR) is audio used as the convolution kernel; it may represent a real acoustic space or be an arbitrary sound for creative processing.
+
+- Provide a useful bundled collection of impulse responses with appropriate redistribution rights, covering conventional spaces and experimental textures.
+- Let users import their own audio as an IR. Aim to support using an existing SoundThing audio source or selected waveform region, including recorded or generated sounds, without requiring external export and reimport.
+- Integrate reverb as a modular effect using the existing audio-routing direction rather than hardcoding it into every sound card. Evaluate the native Web Audio `ConvolverNode` ([API reference](https://developer.mozilla.org/en-US/docs/Web/API/ConvolverNode)) before considering custom convolution DSP.
+- Proposed controls include wet/dry mix, bypass, pre-delay, output level, filtering and IR decay/length shaping. Reverse and stretch are optional later creative extensions; the final control set should follow practical musical use.
+- Store custom IR assets using the managed-source and portable project model; keep referenced audio available through save/open, recovery and cleanup. Do not modify the original source when shaping an IR.
+- Future acceptance checks: built-in and custom IRs produce audible processing; bypass and mix behave predictably; multiple routed sounds work without unexpected clipping or interruption; replacing an IR and saving/reopening a project preserve the intended settings and audio. Evaluate long IR resource usage and audio stability before acceptance.
+
+This is a deferred design requirement, not a commitment to implement reverb immediately or a claim that any reverb device currently exists.
 
 ## 8. Shared Sources, Relationships, and Provenance
 
@@ -416,6 +437,7 @@ The intended first MIDI milestone is live playing from a connected keyboard, not
 - Introduce explicit audio connections between sound things.
 - Add sidechain and other signal-routing relationships.
 - Keep audio routing separate from the canvas's visual edges.
+- If implementing a native reverb device, follow the convolution reverb requirements in Section 7, including built-in and user-supplied impulse responses.
 
 ### Stage 7 — Add automation and modulation
 
@@ -429,6 +451,10 @@ The intended first MIDI milestone is live playing from a connected keyboard, not
 - Add recording and audio export.
 - Improve backup/recovery and source cleanup as project size and storage needs grow.
 - Evaluate desktop packaging with Tauri when browser limitations or desktop-specific capabilities justify it.
+
+### Later-stage refinement — Hardware-inspired instrument cards
+
+Once the core musical functions and parameter model are stable, refine sound cards toward the compact, squarish, knob-oriented instrument/rack presentation described in Section 3. Preserve established playback, editing, routing and persistence behavior. Schedule the work based on functional maturity rather than a fixed release number.
 
 ## 15. Open Design Questions
 
