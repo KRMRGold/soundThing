@@ -9,6 +9,7 @@ import {
   SelectionMode,
   ReactFlowProvider,
   useReactFlow,
+  useUpdateNodeInternals,
   type Connection,
   type Edge,
   type Node,
@@ -16,7 +17,7 @@ import {
   type NodeProps,
   type NodeTypes,
 } from "@xyflow/react";
-import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent } from "react";
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type DragEvent } from "react";
 import {
   describeAudio,
   disposeAudioEngine,
@@ -27,12 +28,14 @@ import {
   pauseSoundThing,
   playSoundThing,
   prepareAudioSource,
+  readInstrumentPlaying,
   releaseAudioSources,
   resumeAudioEngine,
   retainAudioSource,
   setMasterTempo,
   stopDrumRack,
   stopSoundThing,
+  subscribeToNoteActivity,
   swapLoopAudio,
   triggerDrumPad,
   updateSoundThingSettings,
@@ -40,23 +43,27 @@ import {
   type PreparedAudioSource,
 } from "./audio/engine";
 import { largeAudioSize } from "./audio/importSize";
+import { normalizeSampleFades, type SampleFades } from "./audio/playback";
+import { prepareLoopBuffer } from "./audio/loopBuffer";
 import { maxOverdubs, renderOverdub, type OverdubSource, type OverdubVersion } from "./audio/overdub";
 import { allLoopMidiActions, loopMidiActions, midiTriggerKey, recordMidiActions, type LoopMidiAction, type LoopMidiBindings, type MidiTrigger } from "./audio/loopMidi";
 import { defaultBlankLoop, type BlankLoopSettings } from "./audio/loopRecordingSettings";
 import { configureCardMixer } from "./audio/cardMixer";
 import { defaultFilter, type FilterSettings, type RoutingGraph, type StoredFilter } from "./audio/routing";
-import { appendCard, constrainCardMoves, separateMeasuredCards } from "./cardLayout";
+import { appendCard, constrainCardMoves, defaultCardWidth, separateMeasuredCards } from "./cardLayout";
 import { EditHistory, type HistoryDirection } from "./editHistory";
 import { defaultInstrument, normalizeInstrumentSettings, type InstrumentSettings } from "./audio/instrumentSettings";
-import { normalizeDrumRack, padsPerPage, rackPadCount, sliceRack, type DrumRackSettings } from "./audio/drumRack";
-import { createSilence, encodeWave, generateWave, insertionPoint, joinWithSilence, maxParts, renderParts, splitForSilence, splitSequenceForSilence,
-  type AudioRegion, type SilenceInsertion, type WaveShape } from "./audio/sampleEditing";
+import { normalizeDrumRack, padsPerPage, padVoiceSettings, rackPadCount, sliceRack, type DrumRackSettings } from "./audio/drumRack";
+import { createSilence, encodeWave, generateWave, joinWithSilence, maxParts, rebaseAudioParts, renderAudioRange, renderParts,
+  renderSilencedAudio, splitSequenceForSilence, type AudioEdit, type AudioRegion, type WaveShape } from "./audio/sampleEditing";
 import { useInstrumentPlayer } from "./audio/useInstrumentPlayer";
 import { useMidiInput } from "./audio/useMidiInput";
 import { defaultBpm, type SampleTempo } from "./audio/tempo";
 import InstrumentControls from "./components/InstrumentControls";
 import DrumRack from "./components/DrumRack";
 import EmptySound from "./components/EmptySound";
+import CardKnob from "./components/CardKnob";
+import FadeControls from "./components/FadeControls";
 import { OverdubControl } from "./components/LoopCaptureControl";
 import LoopMidiControl, { loopMidiContext } from "./components/LoopMidiControl";
 import { loopCaptureContext } from "./components/loopCaptureContext";
@@ -66,7 +73,7 @@ import FilterCard from "./components/FilterCard";
 import MasterMeter from "./components/MasterMeter";
 import RecordingControl from "./components/RecordingControl";
 import SilenceControls from "./components/SilenceControls";
-import { cardAudioType, carriesAudio } from "./components/audioDrop";
+import { cardAudioType, carriesAudio, dragCardAudio, readDraggedPad } from "./components/audioDrop";
 import TempoControls, { BpmInput } from "./components/TempoControls";
 import SamplerWaveform from "./components/SamplerWaveform";
 import StorageStatus from "./components/StorageStatus";
@@ -118,15 +125,16 @@ type SoundThingData = PlaybackSettings & {
   onCreateInstrument: (id: string) => void;
   onCreateRack: (id: string) => void;
   onRackChange: (id: string, rack: DrumRackSettings) => void;
-  onPadPlay: (id: string, index: number) => void;
+  onPadPlay: (id: string, index: number) => Promise<(() => void) | undefined>;
   onPadPage: (id: string, page: number) => void;
   onAudioDrop: (transfer: DataTransfer, id?: string, pad?: number) => void;
   onLoadFile: (id: string, file: File) => void;
   onGenerate: (id: string, shape: WaveShape, drawing: Float32Array, seconds: number, frequency: number) => void;
   onPartsChange: (id: string, parts: AudioRegion[]) => void;
-  onSilence: (id: string, insertion: SilenceInsertion, slot?: number) => void;
+  onAudioEdit: (id: string, edit: AudioEdit, slot?: number) => void;
   onArm: (id: string) => void;
   onInstrumentChange: (id: string, settings: Partial<InstrumentSettings>) => void;
+  onPianoError: (message: string) => void;
   onTempoChange: (id: string, tempo: SampleTempo | undefined) => void;
   onSettingsChange: (id: string, settings: Partial<PlaybackSettings>) => void;
   onFilterChange: (id: string, settings: Partial<FilterSettings>) => void;
@@ -135,12 +143,14 @@ type SoundThingData = PlaybackSettings & {
 type SoundThingNode = Node<SoundThingData, "soundThing">;
 type CanvasEdit = { nodes: SoundThingNode[]; bpm: number };
 
-const playbackFields = ["playbackRate", "volumeDb", "loop", "sampleStart", "sampleEnd", "loopStart", "loopEnd"] as const;
+const playbackFields = ["playbackRate", "volumeDb", "loop", "sampleStart", "sampleEnd", "loopStart", "loopEnd", "fadeIn", "fadeOut"] as const;
 
 function changedPlayback(current: PlaybackSettings, next: PlaybackSettings): Partial<PlaybackSettings> {
   return Object.fromEntries(playbackFields.filter((key) => current[key] !== next[key]).map((key) => [key, next[key]]));
 }
-const instrumentRouting = createContext<{ armedId: string | null; receiverId?: string; midiInput: boolean }>({ armedId: null, midiInput: false });
+const instrumentRouting = createContext<{ armedId: string | null; receiverId?: string; midiInput: boolean }>({
+  armedId: null, midiInput: false,
+});
 const masterTempo = createContext(defaultBpm);
 const noFilters: StoredFilter[] = [];
 const routingControls = createContext<{ filters: StoredFilter[]; setOutput: (soundId: string, filterId: string | undefined) => void }>({
@@ -161,21 +171,36 @@ function formatSampleTime(seconds: number): string {
 
 function SoundThing({ id, data }: NodeProps<SoundThingNode>) {
   const { deleteElements } = useReactFlow();
+  const updateNodeInternals = useUpdateNodeInternals();
   const readPlayhead = useCallback(() => getSoundThingPlayhead(id), [id]);
   const { armedId, receiverId, midiInput } = useContext(instrumentRouting);
   const masterBpm = useContext(masterTempo);
   const { filters, setOutput } = useContext(routingControls);
+  const { status: capture } = useContext(loopCaptureContext);
   const { instrument, rack } = data;
+  const isInstrument = Boolean(instrument);
+  const subscribe = useCallback((listener: () => void) => isInstrument ? subscribeToNoteActivity(id, listener) : () => {}, [id, isInstrument]);
+  const instrumentPlaying = useSyncExternalStore(subscribe, useCallback(() => isInstrument && readInstrumentPlaying(id), [id, isInstrument]));
   const empty = !data.sourceId;
+  const hasAudioOutput = !empty && filters.length > 0;
+  const hadAudioOutput = useRef(false);
+  useLayoutEffect(() => {
+    if (hadAudioOutput.current === hasAudioOutput) return;
+    hadAudioOutput.current = hasAudioOutput;
+    updateNodeInternals(id);
+  }, [id, hasAudioOutput, updateNodeInternals]);
   const takesDrop = !rack && !instrument;
   const followsTempo = data.loop && data.tempo?.sync === "repitch";
   const updateRegion = (region: { sampleStart: number; sampleEnd: number }) => {
     data.onSettingsChange(id, region);
   };
+  const level = <CardKnob label="Level" min={-30} max={0} step={1} value={data.volumeDb} display={`${data.volumeDb} dB`}
+    onChange={(volumeDb) => data.onSettingsChange(id, { volumeDb })} />;
 
   return (
     <article
-      className={`sound-thing${rack ? " drum-rack" : instrument ? " instrument-card" : ""}`}
+      className={`sound-thing${rack ? " drum-rack" : instrument ? " instrument-card" : empty ? " blank-card" : " sample-card"}`}
+      data-capture-phase={capture?.cardId === id ? capture.phase : undefined}
       aria-label={rack ? `Drum rack ${data.sourceName}` : instrument ? `Instrument ${data.sourceName}` : data.sourceName}
       onDragOver={(event) => {
         if (!takesDrop || !carriesAudio(event.dataTransfer)) return;
@@ -192,7 +217,7 @@ function SoundThing({ id, data }: NodeProps<SoundThingNode>) {
         if (control && event.currentTarget.contains(control)) event.preventDefault();
       }}
     >
-      {!empty && filters.length > 0 && <Handle type="source" position={Position.Right} id="audio-out" className="audio-port"
+      {hasAudioOutput && <Handle type="source" position={Position.Right} id="audio-out" className="audio-port"
         aria-label={`Audio output for ${data.sourceName}`} title="Drag audio output to a filter" />}
       <div className="sound-thing-top">
         <span className="object-mark" aria-hidden="true">{rack ? "D" : instrument ? "I" : "S"}</span>
@@ -220,11 +245,11 @@ function SoundThing({ id, data }: NodeProps<SoundThingNode>) {
       {empty ? <EmptySound id={id} settings={data.loopRecording} bindings={data.midiBindings}
         onSettingsChange={(settings) => data.onLoopRecordingChange(id, settings)} onFile={(file) => data.onLoadFile(id, file)}
         onGenerate={(shape, drawing, seconds, frequency) => data.onGenerate(id, shape, drawing, seconds, frequency)} /> : rack ? (
-        <DrumRack key={data.sourceId} rack={rack} audio={getDecodedAudio(data.sourceId)} waveform={data.waveform}
+        <DrumRack key={data.sourceId} id={id} rack={rack} audio={getDecodedAudio(data.sourceId)} waveform={data.waveform}
           duration={data.duration} start={data.sampleStart} end={data.sampleEnd}
           page={data.padPage ?? 0} onPage={(page) => data.onPadPage(id, page)} onDropSample={(index, transfer) => data.onAudioDrop(transfer, id, index)}
           onChange={(next) => data.onRackChange(id, next)} onPlay={(index) => data.onPadPlay(id, index)}
-          onSilence={(slot, insertion) => data.onSilence(id, insertion, slot)} />
+          onAudioEdit={(slot, edit) => data.onAudioEdit(id, edit, slot)} level={level} />
       ) : (
         <>
         <SamplerWaveform
@@ -234,8 +259,11 @@ function SoundThing({ id, data }: NodeProps<SoundThingNode>) {
           duration={data.duration}
           sampleStart={data.sampleStart}
           sampleEnd={data.sampleEnd}
+          fades={data}
+          onDragRegion={(transfer) => dragCardAudio(transfer, id)}
           playing={data.playing}
           paused={data.paused}
+          active={data.playing || instrumentPlaying}
           readPlayhead={readPlayhead}
           onRegionChange={updateRegion}
         />
@@ -246,43 +274,24 @@ function SoundThing({ id, data }: NodeProps<SoundThingNode>) {
           <span>LENGTH {formatSampleTime(data.sampleEnd - data.sampleStart)}</span>
         </div>
 
-        <div className="setting-row nodrag nopan nowheel region-setting">
-          <label htmlFor={`start-${id}`}>Start</label>
-          <input
-            id={`start-${id}`}
-            type="range"
-            min="0"
-            max={data.duration}
-            step="0.01"
-            value={data.sampleStart}
-            aria-valuetext={`${data.sampleStart.toFixed(2)} seconds`}
-            onChange={(event) => updateRegion({
-              sampleStart: Math.min(Number(event.target.value), data.sampleEnd - Math.min(0.01, data.duration)),
-              sampleEnd: data.sampleEnd,
-            })}
-          />
-          <output>{formatSampleTime(data.sampleStart)}</output>
-        </div>
-        <div className="setting-row nodrag nopan nowheel region-setting">
-          <label htmlFor={`end-${id}`}>End</label>
-          <input
-            id={`end-${id}`}
-            type="range"
-            min="0"
-            max={data.duration}
-            step="0.01"
-            value={data.sampleEnd}
-            aria-valuetext={`${data.sampleEnd.toFixed(2)} seconds`}
-            onChange={(event) => updateRegion({
-              sampleStart: data.sampleStart,
-              sampleEnd: Math.max(Number(event.target.value), data.sampleStart + Math.min(0.01, data.duration)),
-            })}
-          />
-          <output>{formatSampleTime(data.sampleEnd)}</output>
+        <div className="sample-trim has-fades" role="group" aria-label="Selection boundaries">
+          <CardKnob id={`start-${id}`} label="Start" min={0} max={data.duration} step={0.01} value={data.sampleStart}
+            display={formatSampleTime(data.sampleStart)} valueText={`${data.sampleStart.toFixed(2)} seconds`}
+            onChange={(start) => updateRegion({
+              sampleStart: Math.min(start, data.sampleEnd - Math.min(0.01, data.duration)), sampleEnd: data.sampleEnd,
+            })} />
+          <CardKnob id={`end-${id}`} label="End" min={0} max={data.duration} step={0.01} value={data.sampleEnd}
+            display={formatSampleTime(data.sampleEnd)} valueText={`${data.sampleEnd.toFixed(2)} seconds`}
+            onChange={(end) => updateRegion({
+              sampleStart: data.sampleStart, sampleEnd: Math.max(end, data.sampleStart + Math.min(0.01, data.duration)),
+            })} />
+          <FadeControls fades={data} length={data.sampleEnd - data.sampleStart} onChange={(fades) => data.onSettingsChange(id, fades)} />
         </div>
 
         {instrument ? (
-          <InstrumentControls settings={instrument} onChange={(changes) => data.onInstrumentChange(id, changes)} />
+          <InstrumentControls target={{ id, sourceId: data.sourceId, instrument, volumeDb: data.volumeDb,
+            sampleStart: data.sampleStart, sampleEnd: data.sampleEnd, fadeIn: data.fadeIn, fadeOut: data.fadeOut }}
+            onError={data.onPianoError} onChange={(changes) => data.onInstrumentChange(id, changes)} level={level} />
         ) : (
           <>
           <div className="transport nodrag nopan nowheel sampler-transport">
@@ -298,11 +307,15 @@ function SoundThing({ id, data }: NodeProps<SoundThingNode>) {
               </select>
             </label>
           </div>
-          <OverdubControl id={id} loop={data.loop} playing={data.playing} canUndo={Boolean(data.overdubs?.length)}
+          <OverdubControl id={id} loop={data.loop} playing={data.playing} layerCount={data.overdubs?.length ?? 0}
             source={data.overdubSource} onSourceChange={(source) => data.onOverdubSource(id, source)}
             onRecord={() => data.onOverdub(id)} onUndo={() => data.onUndoOverdub(id)} />
-          {data.loop && <LoopMidiControl id={id} bindings={data.midiBindings} />}
-          {!followsTempo && <div className="setting-row nodrag nopan nowheel">
+          </>
+        )}
+        </>
+      )}
+      {!empty && !instrument && !rack && <div className="card-performance">
+        {!followsTempo && <div className="setting-row nodrag nopan nowheel card-rate">
             <label htmlFor={`rate-${id}`}>Rate</label>
             <input
               id={`rate-${id}`}
@@ -315,52 +328,46 @@ function SoundThing({ id, data }: NodeProps<SoundThingNode>) {
             />
             <output>{data.playbackRate.toFixed(2)}×</output>
           </div>}
-          <TempoControls tempo={data.tempo} masterBpm={masterBpm} loop={data.loop} rate={data.playbackRate}
-            onChange={(tempo) => data.onTempoChange(id, tempo)} />
-          </>
-        )}
-        </>
-      )}
-      {!empty && <div className="setting-row nodrag nopan nowheel">
-        <label htmlFor={`volume-${id}`}>Level</label>
-        <input
-          id={`volume-${id}`}
-          type="range"
-          min="-30"
-          max="0"
-          step="1"
-          value={data.volumeDb}
-          onChange={(event) => data.onSettingsChange(id, { volumeDb: Number(event.target.value) })}
-        />
-        <output>{data.volumeDb} dB</output>
+        {level}
       </div>}
-      {!empty && filters.length > 0 && <label className="card-output nodrag nopan nowheel">Output
-        <select aria-label="Audio output" value={data.outputFilterId ?? ""} onChange={(event) => setOutput(id, event.target.value || undefined)}>
-          <option value="">Master</option>
-          {filters.map((filter) => <option key={filter.id} value={filter.id}>{filter.name}</option>)}
-        </select>
-      </label>}
-      {!empty && !rack && <div className="card-source-actions nodrag nopan nowheel">
-        <button type="button" draggable className="card-action drag-region" title="Drag the selected audio to a card, pad, or the canvas"
-          onDragStart={(event) => { event.dataTransfer.setData(cardAudioType, id); event.dataTransfer.effectAllowed = "copy"; }}>Drag region</button>
-        {!instrument && <button type="button" className="card-action" onClick={() => data.onCreateRack(id)}>Create drum rack</button>}
+      {!empty && (!rack || filters.length > 0) && <div className="card-utilities">
+        {filters.length > 0 && <label className="card-output nodrag nopan nowheel">Output
+          <select aria-label="Audio output" value={data.outputFilterId ?? ""} onChange={(event) => setOutput(id, event.target.value || undefined)}>
+            <option value="">Master</option>
+            {filters.map((filter) => <option key={filter.id} value={filter.id}>{filter.name}</option>)}
+          </select>
+        </label>}
+        {!rack && <div className="card-source-actions nodrag nopan nowheel">
+          <button type="button" draggable className="card-action drag-region" title="Drag the selected audio to a card, pad, or the canvas"
+            onDragStart={(event) => dragCardAudio(event.dataTransfer, id)}>Drag audio</button>
+          {!instrument && <button type="button" className="card-action" onClick={() => data.onCreateRack(id)}>Create drum rack</button>}
+          <button type="button" className="card-action" title="Reverse the audio on this card" onClick={() => data.onAudioEdit(id, "reverse")}>Reverse</button>
+          <button type="button" className="card-action" title="Trim the card to the selected range"
+            disabled={data.sampleStart === 0 && data.sampleEnd === data.duration}
+            onClick={() => data.onAudioEdit(id, "keep-selection")}>Keep selection</button>
       </div>}
-      {!empty && !rack && <SilenceControls start={data.sampleStart} end={data.sampleEnd} parts={data.parts}
-        readPlayhead={data.playing || data.paused ? readPlayhead : undefined}
-        onApply={(insertion) => data.onSilence(id, insertion)} />}
-      {data.parts && <details className="combined-parts nodrag nopan nowheel">
-        <summary>{data.parts.length} {data.parts.length === 1 ? "region" : "regions"}</summary>
-        <ol>{data.parts.map((part, index, parts) => <li key={index}>
-          <span title={part.name}>{part.name}</span>
-          <button type="button" className="card-action" aria-label={`Move region ${index + 1} earlier`} disabled={index === 0} onClick={() => {
-            const next = parts.slice();
-            [next[index - 1], next[index]] = [next[index], next[index - 1]];
-            data.onPartsChange(id, next);
-          }}>↑</button>
-          <button type="button" className="card-action" aria-label={`Remove region ${index + 1}`} disabled={parts.length === 1}
-            onClick={() => data.onPartsChange(id, parts.filter((_, i) => i !== index))}>×</button>
-        </li>)}</ol>
-      </details>}
+      </div>}
+      {!empty && !rack && <div className="card-details">
+        {!instrument && <TempoControls tempo={data.tempo} masterBpm={masterBpm} loop={data.loop} rate={data.playbackRate}
+          onChange={(tempo) => data.onTempoChange(id, tempo)} />}
+        {!instrument && data.loop && <LoopMidiControl id={id} bindings={data.midiBindings} />}
+        <SilenceControls start={data.sampleStart} end={data.sampleEnd} duration={data.duration} parts={data.parts}
+          readPlayhead={data.playing || data.paused ? readPlayhead : undefined}
+          onApply={(edit) => data.onAudioEdit(id, edit)} />
+        {data.parts && <details className="combined-parts nodrag nopan nowheel">
+          <summary>{data.parts.length} {data.parts.length === 1 ? "clip" : "clips"}</summary>
+          <ol>{data.parts.map((part, index, parts) => <li key={index}>
+            <span title={part.name}>{part.name}</span>
+            <button type="button" className="card-action" aria-label={`Move clip ${index + 1} earlier`} disabled={index === 0} onClick={() => {
+              const next = parts.slice();
+              [next[index - 1], next[index]] = [next[index], next[index - 1]];
+              data.onPartsChange(id, next);
+            }}>↑</button>
+            <button type="button" className="card-action" aria-label={`Remove clip ${index + 1}`} disabled={parts.length === 1}
+              onClick={() => data.onPartsChange(id, parts.filter((_, i) => i !== index))}>×</button>
+          </li>)}</ol>
+        </details>}
+      </div>}
     </article>
   );
 }
@@ -405,6 +412,7 @@ function storedSoundThings(nodes: SoundThingNode[]): StoredSoundThing[] {
     sampleEnd: node.data.sampleEnd,
     loopStart: node.data.loopStart,
     loopEnd: node.data.loopEnd,
+    ...(node.data.sourceId && !node.data.rack && normalizeSampleFades(node.data)),
     ...(node.data.instrument && { mode: "instrument", instrument: node.data.instrument }),
     ...(!node.data.sourceId && { mode: "empty" }),
     ...(node.data.rack && { mode: "drumRack", rack: node.data.rack }),
@@ -447,12 +455,66 @@ async function manageAudio(blob: Blob, name: string) {
 
 type ManagedAudio = NonNullable<Awaited<ReturnType<typeof manageAudio>>>;
 
+async function silenceClips(parts: AudioRegion[], start: number, end: number, smoothEdges: boolean) {
+  let offset = 0;
+  const edited: AudioRegion[] = [];
+  for (const part of parts) {
+    const duration = part.end - part.start;
+    const from = Math.max(0, start - offset);
+    const to = Math.min(duration, end - offset);
+    offset += duration;
+    if (to <= from) {
+      edited.push(part);
+      continue;
+    }
+    const original = getDecodedAudio(part.sourceId);
+    if (!original) throw new Error("The clip source could not be loaded.");
+    const audio = await manageAudio(renderSilencedAudio(original, part.start + from, part.start + to,
+      smoothEdges, part.start, part.end), part.name);
+    if (!audio) return;
+    edited.push({ ...part, sourceId: audio.sourceId, start: 0, end: audio.duration });
+  }
+  return edited;
+}
+
 function wholeAudio(audio: ManagedAudio) {
   return { ...audio, ...normalizePlaybackSettings({}, audio.duration) };
 }
 
-function selectedRegion(data: SoundThingData): AudioRegion {
+function selectedRegion(data: SoundThingData): Omit<AudioRegion, "fadeIn" | "fadeOut"> {
   return { sourceId: data.sourceId, name: data.sourceName, start: data.sampleStart, end: data.sampleEnd };
+}
+
+function draggedRegion(source: SoundThingData | undefined, transfer: DataTransfer) {
+  if (!source?.sourceId) return undefined;
+  if (!source.rack) return { part: selectedRegion(source), fades: normalizeSampleFades(source), duration: source.duration, waveform: source.waveform };
+  const index = readDraggedPad(transfer);
+  if (index === undefined || index >= rackPadCount(source.rack)) return undefined;
+  const sample = source.rack.samples?.[index];
+  const pad = sample ?? source.rack.pads[index];
+  if (!pad) return undefined;
+  const sourceId = sample?.sourceId ?? source.sourceId;
+  const sound = getDecodedAudio(sourceId);
+  if (!sound) return undefined;
+  const metadata = sourceId === source.sourceId ? source : describeAudio(sound);
+  const end = Math.min(sound.duration, sample?.end ?? source.rack.pads[index + 1]?.start ?? source.sampleEnd);
+  if (end <= pad.start) return undefined;
+  return {
+    part: { sourceId, name: sample?.name ?? source.sourceName, start: pad.start, end },
+    fades: normalizeSampleFades(pad), duration: metadata.duration, waveform: metadata.waveform,
+  };
+}
+
+async function renderDraggedFades(part: AudioRegion, fades: SampleFades): Promise<AudioRegion | null> {
+  if (!fades.fadeIn && !fades.fadeOut) return part;
+  const audio = getDecodedAudio(part.sourceId);
+  if (!audio) throw new Error("The dragged audio source could not be loaded.");
+  const prepared = prepareLoopBuffer(audio, part.start, part.end, { ...fades, loop: false });
+  if (!prepared) return part;
+  const channels = Array.from({ length: prepared.audio.numberOfChannels }, (_, index) => prepared.audio.getChannelData(index));
+  const managed = await manageAudio(encodeWave(channels, prepared.audio.sampleRate, true), part.name);
+  return managed && { ...part, sourceId: managed.sourceId, start: part.start - prepared.sourceOffset,
+    end: Math.min(managed.duration, part.end - prepared.sourceOffset) };
 }
 
 function Canvas() {
@@ -494,7 +556,7 @@ function Canvas() {
   const fileInput = useRef<HTMLInputElement>(null);
   const projectInput = useRef<HTMLInputElement>(null);
   const { screenToFlowPosition, flowToScreenPosition, getZoom } = useReactFlow();
-  const { onMidiNote, releaseAll, setTarget, padPage } = useInstrumentPlayer(operationInProgress, setMessage);
+  const { onMidiNote, onMidiPitchBend, releaseAll, setTarget, padPage } = useInstrumentPlayer(operationInProgress, setMessage);
   const [learning, setLearning] = useState<{ id: string; action: LoopMidiAction } | null>(null);
   const learningRef = useRef<typeof learning>(null);
   const cancelMidiLearning = useCallback((id?: string) => {
@@ -506,7 +568,7 @@ function Canvas() {
   const armed = nodes.find((node) => node.id === armedId && (node.data.instrument || node.data.rack));
   const receiver = armed ?? (selectedReceivers.length === 1 ? selectedReceivers[0] : undefined);
   const receiverId = receiver?.id;
-  const { sourceId, sampleStart, sampleEnd, volumeDb, instrument, rack } = receiver?.data ?? {};
+  const { sourceId, sampleStart, sampleEnd, volumeDb, instrument, rack, fadeIn, fadeOut } = receiver?.data ?? {};
   const activePage = rack ? Math.min(receiver?.data.padPage ?? 0, Math.ceil(rackPadCount(rack) / padsPerPage) - 1) : 0;
   useLayoutEffect(() => { padPage.current = activePage; }, [activePage, padPage]);
 
@@ -516,8 +578,8 @@ function Canvas() {
       return;
     }
     if (rack) setTarget({ id: receiverId, sourceId, sampleEnd, volumeDb, rack });
-    else if (instrument) setTarget({ id: receiverId, sourceId, sampleStart, sampleEnd, volumeDb, instrument });
-  }, [receiverId, sourceId, sampleStart, sampleEnd, volumeDb, instrument, rack, setTarget]);
+    else if (instrument) setTarget({ id: receiverId, sourceId, sampleStart, sampleEnd, volumeDb, instrument, fadeIn, fadeOut });
+  }, [receiverId, sourceId, sampleStart, sampleEnd, volumeDb, instrument, rack, fadeIn, fadeOut, setTarget]);
 
   const routing = useMemo(() => canvasRouting(nodes), [nodes]);
   const filterCards = routing?.filters ?? noFilters;
@@ -602,10 +664,7 @@ function Canvas() {
           return true;
         }
         const blob = renderOverdub(base, take.channels, before.sampleStart, before.sampleEnd);
-        if (!blob) {
-          setMessage("No audio reached the overdub input.");
-          return true;
-        }
+        if (!blob) return "No audio captured. Play or check the selected input.";
         const audio = await manageAudio(blob, "Overdub.wav");
         if (!audio) return false;
         const current = nodesRef.current.find((node) => node.id === id)?.data;
@@ -716,10 +775,11 @@ function Canvas() {
   }, [nodes]);
   const captureValue = useMemo(() => ({
     status: loopCapture.status,
+    notice: loopCapture.notice,
     inputs: overdubInputs,
     start: startCapture,
     cancel: loopCapture.cancel, stop: loopCapture.stop, retry: loopCapture.retry,
-  }), [loopCapture.status, overdubInputs, startCapture, loopCapture.cancel, loopCapture.stop, loopCapture.retry]);
+  }), [loopCapture.status, loopCapture.notice, overdubInputs, startCapture, loopCapture.cancel, loopCapture.stop, loopCapture.retry]);
 
   const cancelOverdub = useCallback((id: string) => {
     if (captureActive.current?.overdub && captureActive.current.cardId === id) cancelLoopCapture();
@@ -844,7 +904,7 @@ function Canvas() {
     return false;
   }, [cancelMidiLearning, captureActive, editNodes, overdub, play, startCapture, stop, stopLoopCapture, undoOverdub]);
 
-  const midi = useMidiInput(onMidiNote, releaseAll, onLoopMidi);
+  const midi = useMidiInput(onMidiNote, releaseAll, onLoopMidi, onMidiPitchBend);
   const { enable: enableMidi } = midi;
   const midiAvailable = Boolean(midi.input);
   useEffect(() => {
@@ -986,7 +1046,7 @@ function Canvas() {
       ...original,
       id: crypto.randomUUID(),
       selected: original.data.instrument || original.data.rack ? false : original.selected,
-      position: { x: original.position.x + 340, y: original.position.y + 45 },
+      position: { x: original.position.x + defaultCardWidth + 40, y: original.position.y + 45 },
       data: {
         ...original.data,
         playbackRate: 1,
@@ -1005,7 +1065,7 @@ function Canvas() {
     if (!original || original.data.instrument || original.data.rack || operationInProgress.current) return;
     const copy: SoundThingNode = {
       id: crypto.randomUUID(), type: "soundThing", selected: true,
-      position: { x: original.position.x + 340, y: original.position.y + 45 },
+      position: { x: original.position.x + defaultCardWidth + 40, y: original.position.y + 45 },
       data: { ...original.data, instrument: defaultInstrument, parts: undefined, overdubs: undefined,
         midiBindings: undefined, overdubSource: undefined, playing: false, paused: false },
     };
@@ -1025,9 +1085,10 @@ function Canvas() {
     const rack = sliceRack(initial, range.sampleStart, range.sampleEnd, audio);
     const copy: SoundThingNode = {
       id: crypto.randomUUID(), type: "soundThing", selected: true,
-      position: { x: original.position.x + 340, y: original.position.y + 45 },
+      position: { x: original.position.x + defaultCardWidth + 40, y: original.position.y + 45 },
       data: { ...original.data, ...range, duration: audio.duration, volumeDb: original.data.volumeDb, tempo: undefined,
-        parts: undefined, overdubs: undefined, midiBindings: undefined, overdubSource: undefined, rack, playing: false, paused: false },
+        fadeIn: undefined, fadeOut: undefined, parts: undefined, overdubs: undefined, midiBindings: undefined,
+        overdubSource: undefined, rack, playing: false, paused: false },
     };
     editNodes((current) => appendCard(current.map((node) => node.selected ? { ...node, selected: false } : node), copy));
   }, [editNodes]);
@@ -1042,15 +1103,27 @@ function Canvas() {
       ? { ...node, data: { ...node.data, padPage: page } } : node));
   }, [setNodes]);
 
-  const appendOrEditParts = useCallback(async (id: string, parts: AudioRegion[]) => {
-    if (parts.length === 0 || parts.length > maxParts) { setMessage(`A card can hold up to ${maxParts} regions.`); return; }
+  const appendOrEditParts = useCallback(async (id: string, parts: AudioRegion[], incoming?: {
+    part: AudioRegion; fades: SampleFades; baseFades?: SampleFades;
+  }) => {
+    if (parts.length === 0 || parts.length + Number(Boolean(incoming)) > maxParts) { setMessage(`A card can hold up to ${maxParts} regions.`); return; }
     if (!beginOperation("Combining regions…")) return;
     try {
+      if (incoming) {
+        const added = await renderDraggedFades(incoming.part, incoming.fades);
+        if (!added) return;
+        if (incoming.baseFades) {
+          const base = await renderDraggedFades(parts[0], incoming.baseFades);
+          if (!base) return;
+          parts = [base, ...parts.slice(1), added];
+        } else parts = [...parts, added];
+      }
       const audio = await manageAudio(await renderParts(parts, getDecodedAudio), "Combined regions.wav");
       if (!audio) return;
       stopSoundThing(id);
       editNodes((current) => current.map((node) => node.id === id ? {
-        ...node, data: { ...node.data, ...audio, ...normalizePlaybackSettings({ playbackRate: node.data.playbackRate, volumeDb: node.data.volumeDb, loop: node.data.loop }, audio.duration), parts, overdubs: undefined, tempo: undefined, playing: false, paused: false },
+        ...node, data: { ...node.data, ...audio, ...normalizePlaybackSettings({ playbackRate: node.data.playbackRate, volumeDb: node.data.volumeDb, loop: node.data.loop }, audio.duration),
+          ...(incoming?.baseFades && { fadeIn: undefined, fadeOut: undefined }), parts, overdubs: undefined, tempo: undefined, playing: false, paused: false },
       } : node));
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "Could not combine the regions.");
@@ -1080,66 +1153,115 @@ function Canvas() {
     if (id === undefined || operationInProgress.current) return;
     const fromId = transfer.getData(cardAudioType);
     const file = transfer.files[0];
-    const from = nodesRef.current.find((node) => node.id === fromId)?.data;
+    const region = draggedRegion(nodesRef.current.find((node) => node.id === fromId)?.data, transfer);
     const into = nodesRef.current.find((node) => node.id === id)?.data;
     if (!into || captureActive.current?.cardId === id) return;
     if (slot !== undefined && into.rack) {
       const rack = into.rack;
-      if (slot >= rackPadCount(rack) || (!from?.sourceId && !file) || !beginOperation("Loading pad…")) return;
+      if (slot >= rackPadCount(rack) || (fromId === id && readDraggedPad(transfer) === slot)
+        || (!region && !file) || !beginOperation("Loading pad…")) return;
       try {
-        const audio = from?.sourceId ? null : await manageAudio(file, file.name);
-        const region = from?.sourceId ? selectedRegion(from) : audio && { sourceId: audio.sourceId, name: audio.sourceName, start: 0, end: audio.duration };
-        if (region) {
+        const audio = region ? null : await manageAudio(file, file.name);
+        const part = region?.part ?? (audio && { sourceId: audio.sourceId, name: audio.sourceName, start: 0, end: audio.duration });
+        if (part) {
           const pad = rack.samples?.[slot] ?? rack.pads[slot];
-          updateRack(id, { ...rack, samples: { ...rack.samples, [slot]: { ...region, volumeDb: pad?.volumeDb ?? 0, choke: pad?.choke ?? 0 } } });
+          updateRack(id, { ...rack, samples: { ...rack.samples, [slot]: {
+            ...part, ...padVoiceSettings(pad), ...region?.fades, volumeDb: pad?.volumeDb ?? 0, choke: pad?.choke ?? 0,
+          } } });
         }
       } catch (error) { setMessage(error instanceof Error ? error.message : "Could not load pad audio."); }
       finally { finishOperation(); }
       return;
     }
     if (into.rack || into.instrument || fromId === id) return;
-    if (from?.sourceId) {
+    if (region) {
       if (into.sourceId) {
-        await appendOrEditParts(id, [...(into.parts ?? [selectedRegion(into)]), selectedRegion(from)]);
+        await appendOrEditParts(id, into.parts ?? [selectedRegion(into)], {
+          part: region.part, fades: region.fades, baseFades: into.parts ? undefined : normalizeSampleFades(into),
+        });
       } else {
         cancelMidiLearning(id);
         editNodes((current) => current.map((node) => node.id === id ? {
-          ...node, data: { ...node.data, sourceId: from.sourceId, sourceName: from.sourceName, duration: from.duration,
-            waveform: from.waveform, midiBindings: undefined, loopRecording: undefined,
-            ...normalizePlaybackSettings({ sampleStart: from.sampleStart, sampleEnd: from.sampleEnd }, from.duration) },
+          ...node, data: { ...node.data, sourceId: region.part.sourceId, sourceName: region.part.name, duration: region.duration,
+            waveform: region.waveform, midiBindings: undefined, loopRecording: undefined,
+            ...normalizePlaybackSettings({ sampleStart: region.part.start, sampleEnd: region.part.end, ...region.fades }, region.duration) },
         } : node));
       }
     } else if (file && !into.sourceId) loadCardFile(id, file);
     else if (file) setMessage("Drop files on a blank card, drum pad, or the canvas.");
   }, [appendOrEditParts, beginOperation, cancelMidiLearning, captureActive, finishOperation, loadCardFile, editNodes, updateRack]);
 
-  const addSilence = useCallback(async (id: string, insertion: SilenceInsertion, slot?: number) => {
+  const editSoundAudio = useCallback(async (id: string, edit: AudioEdit, slot?: number) => {
     const node = nodesRef.current.find((entry) => entry.id === id);
     if (!node?.data.sourceId) return;
     const { data } = node;
     const { rack, instrument } = data;
     const sample = slot === undefined ? undefined : rack?.samples?.[slot];
     const pad = slot === undefined ? undefined : sample ?? rack?.pads[slot];
-    if ((rack && !pad) || !beginOperation("Inserting silence…")) return;
+    const status = edit === "reverse" ? "Reversing audio…" : edit === "keep-selection" ? "Keeping selection…"
+      : "silenceSelection" in edit ? "Silencing audio…" : "Adding a gap…";
+    if ((rack && (!pad || edit === "keep-selection")) || !beginOperation(status)) return;
+    cancelOverdub(id);
     try {
-      const silence = createSilence(insertion.lengthMs);
-      const name = `Silence · ${insertion.lengthMs} ms`;
-      const gap: AudioRegion = { sourceId: "", name, start: 0, end: silence.duration };
       const keepParts = !rack && !instrument;
-
-      const source = sample?.sourceId ?? data.sourceId;
+      const sourceId = sample?.sourceId ?? data.sourceId;
       const originalName = sample?.name ?? data.sourceName;
+      const original = getDecodedAudio(sourceId);
+      if (!original) throw new Error("The audio source could not be loaded.");
       const trim = selectedRegion(data);
-      const range: AudioRegion = pad && rack && slot !== undefined ? {
-        sourceId: source, name: originalName, start: pad.start,
-        end: sample?.end ?? rack.pads[slot + 1]?.start ?? data.sampleEnd,
-      } : keepParts ? { ...trim, start: 0, end: data.duration } : trim;
-      const sourceParts = data.parts ?? [range];
-      const cut = "at" in insertion ? insertion.at : insertionPoint(sourceParts, insertion.afterRegion);
-      const split = "afterRegion" in insertion ? { parts: sourceParts, after: insertion.afterRegion }
-        : data.parts ? splitSequenceForSilence(sourceParts, cut)
-        : { parts: splitForSilence(range, cut), after: 0 };
-      let parts = joinWithSilence(split.parts, split.after, gap, insertion.smoothEdges);
+      const padRange = pad && rack && slot !== undefined ? {
+        sourceId, name: originalName, start: pad.start,
+        end: Math.min(original.duration, sample?.end ?? rack.pads[slot + 1]?.start ?? data.sampleEnd),
+      } : undefined;
+      const full = padRange ?? { ...trim, start: 0, end: original.duration };
+
+      function applyAudio(audio: ManagedAudio, parts?: AudioRegion[], settings?: PlaybackSettings) {
+        if (rack && pad && slot !== undefined) {
+          updateRack(id, { ...rack, samples: { ...rack.samples, [slot]: {
+            ...padVoiceSettings(pad), sourceId: audio.sourceId, name: audio.sourceName, start: 0, end: audio.duration, volumeDb: pad.volumeDb, choke: pad.choke,
+          } } });
+        } else {
+          stopSoundThing(id);
+          editNodes((current) => current.map((entry) => entry.id === id ? {
+            ...entry, data: { ...entry.data, ...audio, ...settings, parts: parts?.length ? parts : undefined,
+              overdubs: undefined, playing: false, paused: false },
+          } : entry));
+        }
+      }
+
+      if (typeof edit === "string") {
+        const reverse = edit === "reverse";
+        const range = reverse ? full : trim;
+        const audio = await manageAudio(renderAudioRange(original, range.start, range.end, reverse), originalName);
+        if (!audio) return;
+        const parts = data.parts && rebaseAudioParts(data.parts, audio.sourceId, range.start, audio.duration, reverse);
+        const region = reverse ? {
+          sampleStart: audio.duration - data.sampleEnd, sampleEnd: audio.duration - data.sampleStart,
+          loopStart: audio.duration - data.loopEnd, loopEnd: audio.duration - data.loopStart,
+        } : { sampleStart: 0, sampleEnd: audio.duration, loopStart: data.loopStart - trim.start, loopEnd: data.loopEnd - trim.start };
+        applyAudio(audio, parts, normalizePlaybackSettings({ ...data, ...region }, audio.duration));
+        return;
+      }
+
+      if ("silenceSelection" in edit) {
+        const selection = padRange ?? trim;
+        const wav = renderSilencedAudio(original, selection.start, selection.end, edit.smoothEdges, full.start, full.end);
+        const edited = await manageAudio(wav, originalName);
+        if (!edited) return;
+        const parts = data.parts && await silenceClips(data.parts, trim.start, trim.end, edit.smoothEdges);
+        if (data.parts && !parts) return;
+        applyAudio(edited, parts);
+        return;
+      }
+
+      const silence = createSilence(edit.lengthMs);
+      const name = `Silence · ${edit.lengthMs} ms`;
+      const gap: AudioRegion = { sourceId: "", name, start: 0, end: silence.duration };
+      const sourceParts = data.parts ?? [full];
+      const split = "afterRegion" in edit ? { parts: sourceParts, after: edit.afterRegion }
+        : edit.at === full.end ? { parts: sourceParts, after: sourceParts.length - 1 }
+        : splitSequenceForSilence(sourceParts, edit.at - full.start);
+      let parts = joinWithSilence(split.parts, split.after, gap, edit.smoothEdges);
 
       if (keepParts) {
         const stored = await manageAudio(encodeWave([silence.getChannelData(0)], silence.sampleRate), name);
@@ -1147,29 +1269,14 @@ function Canvas() {
         parts = parts.map((part) => part === gap ? { ...part, sourceId: stored.sourceId, end: stored.duration } : part);
       }
       const wav = await renderParts(parts, (sourceId) => sourceId === "" ? silence : getDecodedAudio(sourceId));
-      const edited = await manageAudio(wav, originalName);
-      if (!edited) return;
-      if (rack && pad && slot !== undefined) {
-        updateRack(id, { ...rack, samples: { ...rack.samples, [slot]: {
-          sourceId: edited.sourceId, name: edited.sourceName, start: 0, end: edited.duration, volumeDb: pad.volumeDb, choke: pad.choke,
-        } } });
-        return;
-      }
-      stopSoundThing(id);
-      const region = keepParts ? {
-        sampleStart: cut < trim.start ? trim.start + silence.duration : trim.start,
-        sampleEnd: cut <= trim.end ? trim.end + silence.duration : trim.end,
-      } : {};
-      const settings = normalizePlaybackSettings({
-        ...region, playbackRate: data.playbackRate, volumeDb: data.volumeDb, loop: data.loop,
-      }, edited.duration);
-      editNodes((current) => current.map((entry) => entry.id === id ? {
-        ...entry, data: { ...entry.data, ...edited, ...settings, parts: keepParts ? parts : undefined, overdubs: undefined, playing: false, paused: false },
-      } : entry));
+      const audio = await manageAudio(wav, originalName);
+      if (!audio) return;
+      const { playbackRate, volumeDb, loop, fadeIn, fadeOut } = data;
+      applyAudio(audio, keepParts ? parts : undefined, normalizePlaybackSettings({ playbackRate, volumeDb, loop, fadeIn, fadeOut }, audio.duration));
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : "Could not insert silence.");
+      setMessage(error instanceof Error ? error.message : "Could not edit the audio.");
     } finally { finishOperation(); }
-  }, [beginOperation, editNodes, finishOperation, updateRack]);
+  }, [beginOperation, cancelOverdub, editNodes, finishOperation, updateRack]);
 
   const playPad = useCallback(async (id: string, index: number) => {
     const node = nodesRef.current.find((entry) => entry.id === id);
@@ -1178,7 +1285,7 @@ function Canvas() {
     try {
       await resumeAudioEngine();
       const current = nodesRef.current.find((entry) => entry.id === id)?.data;
-      if (current?.rack === rack && !operationInProgress.current) triggerDrumPad({ ...current, id, rack }, index, 1);
+      if (current?.rack === rack && !operationInProgress.current) return triggerDrumPad({ ...current, id, rack }, index, 1);
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "Could not play the pad.");
     }
@@ -1224,15 +1331,16 @@ function Canvas() {
         onLoadFile: loadCardFile,
         onGenerate: generateCardAudio,
         onPartsChange: appendOrEditParts,
-        onSilence: addSilence,
+        onAudioEdit: editSoundAudio,
         onArm: toggleArm,
         onInstrumentChange: updateInstrument,
+        onPianoError: setMessage,
         onTempoChange: updateTempo,
         onSettingsChange: updateSettings,
         onFilterChange: updateFilter,
       },
     };
-  }, [addSilence, appendOrEditParts, changeLoopRecording, changePadPage, createInstrument, createRack, dropOnCard, duplicate, generateCardAudio, loadCardFile,
+  }, [appendOrEditParts, changeLoopRecording, changePadPage, createInstrument, createRack, dropOnCard, duplicate, editSoundAudio, generateCardAudio, loadCardFile,
     overdub, pause, play, playPad, setOverdubSource, stop, toggleArm, undoOverdub, updateFilter, updateInstrument, updateRack, updateSettings, updateTempo]);
 
   const makeFilter = useCallback(({ id, name, position, settings }: StoredFilter): SoundThingNode => {
@@ -1303,20 +1411,20 @@ function Canvas() {
 
   const placeCard = useCallback(() => {
     const center = screenToFlowPosition({ x: window.innerWidth / 2, y: window.innerHeight / 2 });
-    const origin = { x: center.x - 150, y: center.y - 180 };
+    const origin = { x: center.x - defaultCardWidth / 2, y: center.y - 180 };
     const candidates = [
       origin,
-      { x: origin.x - 330, y: origin.y },
-      { x: origin.x + 330, y: origin.y },
+      { x: origin.x - defaultCardWidth - 30, y: origin.y },
+      { x: origin.x + defaultCardWidth + 30, y: origin.y },
       { x: origin.x, y: origin.y - 450 },
       { x: origin.x, y: origin.y + 450 },
     ];
     return candidates.find((position) => {
       const top = flowToScreenPosition(position);
-      const right = flowToScreenPosition({ x: position.x + 300, y: position.y + 310 });
+      const right = flowToScreenPosition({ x: position.x + defaultCardWidth, y: position.y + 310 });
       return top.x >= 12 && top.y >= 112 && right.x <= window.innerWidth - 12 && right.y <= window.innerHeight - 44
         && nodesRef.current.every((node) => (
-          position.x + 316 <= node.position.x || node.position.x + (node.measured?.width ?? 300) + 16 <= position.x
+          position.x + defaultCardWidth + 16 <= node.position.x || node.position.x + (node.measured?.width ?? defaultCardWidth) + 16 <= position.x
           || position.y + 436 <= node.position.y || node.position.y + (node.measured?.height ?? 420) + 16 <= position.y
         ));
     }) ?? { x: origin.x + 24, y: origin.y + 24 };
@@ -1536,10 +1644,10 @@ function Canvas() {
     if (operationInProgress.current) return;
     const position = screenToFlowPosition({ x: event.clientX, y: event.clientY });
     const id = event.dataTransfer.getData(cardAudioType);
-    const source = nodesRef.current.find((node) => node.id === id)?.data;
-    if (source?.sourceId) {
-      const card = makeNode({ id: crypto.randomUUID(), sourceId: source.sourceId, sourceName: source.sourceName, duration: source.duration,
-        waveform: source.waveform, ...normalizePlaybackSettings({ sampleStart: source.sampleStart, sampleEnd: source.sampleEnd }, source.duration), position });
+    const region = draggedRegion(nodesRef.current.find((node) => node.id === id)?.data, event.dataTransfer);
+    if (region) {
+      const card = makeNode({ id: crypto.randomUUID(), sourceId: region.part.sourceId, sourceName: region.part.name, duration: region.duration,
+        waveform: region.waveform, ...normalizePlaybackSettings({ sampleStart: region.part.start, sampleEnd: region.part.end, ...region.fades }, region.duration), position });
       editNodes((current) => appendCard(current, card));
     } else if (event.dataTransfer.files.length) void addFiles(event.dataTransfer.files, position);
   }, [addFiles, makeNode, screenToFlowPosition, editNodes]);
@@ -1560,7 +1668,7 @@ function Canvas() {
       <header className="topbar">
         <div className="brand">
           <span className="brand-symbol">s</span>
-          <div><strong>soundThing</strong><small>playable canvas · prototype 0.21.0</small></div>
+          <div><strong>soundThing</strong><small>playable canvas · prototype 0.29.0</small></div>
         </div>
         <div className="toolbar">
           <label className="master-tempo">BPM <BpmInput label="Master BPM" value={masterBpm} disabled={busy !== null || Boolean(loopCapture.status?.fixed)} onChange={(bpm) => {

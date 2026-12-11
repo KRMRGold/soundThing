@@ -1,5 +1,6 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import { makeToneWav } from "../fixtures/audio";
+import { expectRecordingSignal } from "../fixtures/recordingPreview";
 
 const button = (owner: Locator | Page, name: string) => owner.getByRole("button", { name, exact: true });
 
@@ -38,17 +39,17 @@ test("overdubs the selected card while a different backing card keeps playing", 
   const loop = await importTone(page, "target-loop.wav", 440);
   const lead = await importTone(page, "lead.wav", 660);
   const backing = await importTone(page, "backing.wav", 880);
-  const input = loop.getByRole("combobox", { name: "Overdub input" });
+  const input = loop.getByRole("combobox", { name: "Record from" });
   await expect(input.locator("option").filter({ hasText: "target-loop.wav" })).toHaveCount(0);
   await input.selectOption({ label: "lead.wav" });
   await button(loop, "Play").press("Enter");
   await button(backing, "Play").press("Enter");
   await expect.poll(async () => (await bandLevels(page, loop)).extra).toBeGreaterThan(-35);
 
-  await button(loop, "Overdub").press("Enter");
+  await button(loop, "Add layer").press("Enter");
   await expect(button(loop, "Cancel take")).toBeVisible();
   await button(lead, "Play").press("Enter");
-  await expect(button(loop, "Undo overdub")).toBeVisible({ timeout: 6500 });
+  await expect(button(loop, "Undo last layer")).toBeVisible({ timeout: 6500 });
   await expect(button(backing, "Pause")).toBeVisible();
   await expect(input.locator("option:checked")).toHaveText("lead.wav");
   await button(lead, "Stop").press("Enter");
@@ -59,15 +60,15 @@ test("overdubs the selected card while a different backing card keeps playing", 
   }).toBe(true);
   await expect(button(loop, "Pause")).toBeVisible();
 
-  await button(loop, "Overdub").press("Enter");
+  await button(loop, "Add layer").press("Enter");
   await expect(button(loop, "Cancel take")).toBeVisible();
   await button(lead, "Delete card").press("Enter");
   await expect(input.locator("option:checked")).toHaveText("Input removed");
-  await expect(button(loop, "Overdub")).toBeDisabled();
+  await expect(button(loop, "Add layer")).toBeDisabled();
   await expect(button(loop, "Pause")).toBeVisible();
-  await button(loop, "Undo overdub").press("Enter");
+  await button(loop, "Undo last layer").press("Enter");
   await expect.poll(async () => (await bandLevels(page, loop)).layer).toBeLessThan(-55);
-  await expect(button(loop, "Undo overdub")).toHaveCount(0);
+  await expect(button(loop, "Undo last layer")).toHaveCount(0);
 });
 
 test("overdub keeps the base level, stacks one pass per press, and supports live undo and redo", async ({ page }) => {
@@ -75,15 +76,17 @@ test("overdub keeps the base level, stacks one pass per press, and supports live
   const loop = await importTone(page, "loop.wav", 440);
   const layer = await importTone(page, "layer.wav", 660);
   const extra = await importTone(page, "extra.wav", 880);
-  await expect(button(loop, "Overdub")).toBeDisabled();
+  await expect(button(loop, "Add layer")).toBeDisabled();
   await button(loop, "Play").press("Enter");
   await expect.poll(async () => (await bandLevels(page, loop)).base).toBeGreaterThan(-35);
   const before = await bandLevels(page, loop);
 
   await button(layer, "Play").press("Enter");
-  await button(loop, "Overdub").press("Enter");
-  await expect(loop.getByText("Overdubbing…", { exact: true })).toBeVisible();
-  await expect(button(loop, "Undo overdub")).toBeVisible({ timeout: 6000 });
+  await button(loop, "Add layer").press("Enter");
+  await expect(loop.getByText("Recording layer · one loop", { exact: true })).toBeVisible();
+  await expectRecordingSignal(loop);
+  await expect(button(loop, "Undo last layer")).toBeVisible({ timeout: 6000 });
+  await expect(loop.getByRole("group", { name: "Recording preview", exact: true })).toHaveCount(0);
   await button(layer, "Stop").press("Enter");
   await expect.poll(async () => (await bandLevels(page, loop)).layer).toBeGreaterThan(-43);
   const afterFirst = await bandLevels(page, loop);
@@ -92,18 +95,18 @@ test("overdub keeps the base level, stacks one pass per press, and supports live
   await expect(button(loop, "Pause")).toBeVisible();
 
   await button(extra, "Play").press("Enter");
-  await button(loop, "Overdub").press("Enter");
-  await expect(loop.getByText("Overdubbing…", { exact: true })).toBeVisible();
-  await expect(button(loop, "Undo overdub")).toBeVisible({ timeout: 6000 });
+  await button(loop, "Add layer").press("Enter");
+  await expect(loop.getByText("Recording layer · one loop", { exact: true })).toBeVisible();
+  await expect(button(loop, "Undo last layer")).toBeVisible({ timeout: 6000 });
   await button(extra, "Stop").press("Enter");
   await expect.poll(async () => (await bandLevels(page, loop)).extra).toBeGreaterThan(-43);
 
-  await button(loop, "Undo overdub").press("Enter");
+  await button(loop, "Undo last layer").press("Enter");
   await expect.poll(async () => {
     const levels = await bandLevels(page, loop);
     return levels.extra < -55 && levels.layer > -43;
   }).toBe(true);
-  await button(loop, "Undo overdub").press("Enter");
+  await button(loop, "Undo last layer").press("Enter");
   await expect.poll(async () => (await bandLevels(page, loop)).layer).toBeLessThan(-55);
   await expect(button(loop, "Pause")).toBeVisible();
   await button(page, "Undo").press("Enter");
@@ -138,13 +141,13 @@ test("input overdub follows a repitched loop and retains last-pass undo when reo
   await originalBpm.fill("240");
   await originalBpm.press("Enter");
   await loop.getByRole("combobox", { name: "Tempo sync" }).selectOption("repitch");
-  await loop.getByRole("combobox", { name: "Overdub input" }).selectOption("mic");
+  await loop.getByRole("combobox", { name: "Record from" }).selectOption("mic");
   await button(loop, "Play").press("Enter");
-  await expect(button(loop, "Overdub")).toBeEnabled();
-  await button(loop, "Overdub").press("Enter");
-  await expect(loop.getByText("Overdubbing…", { exact: true })).toBeVisible({ timeout: 6000 });
+  await expect(button(loop, "Add layer")).toBeEnabled();
+  await button(loop, "Add layer").press("Enter");
+  await expect(loop.getByText("Recording layer · one loop", { exact: true })).toBeVisible({ timeout: 6000 });
   expect((await bandLevels(page, loop)).layer).toBeLessThan(-55);
-  await expect(button(loop, "Undo overdub")).toBeVisible({ timeout: 7500 });
+  await expect(button(loop, "Undo last layer")).toBeVisible({ timeout: 7500 });
   await expect.poll(async () => (await bandLevels(page, loop)).layer).toBeGreaterThan(-43);
   const mix = await bandLevels(page, loop);
   expect(mix.rate).toBe(0.5);
@@ -164,10 +167,10 @@ test("input overdub follows a repitched loop and retains last-pass undo when reo
     await button(fresh, "Open project").click();
     await (await picker).setFiles(path);
     const reopened = fresh.getByRole("article", { name: "repitch.wav", exact: true });
-    await expect(button(reopened, "Undo overdub")).toBeVisible();
+    await expect(button(reopened, "Undo last layer")).toBeVisible();
     await button(reopened, "Play").press("Enter");
     await expect.poll(async () => (await bandLevels(fresh, reopened)).layer).toBeGreaterThan(-43);
-    await button(reopened, "Undo overdub").press("Enter");
+    await button(reopened, "Undo last layer").press("Enter");
     await expect.poll(async () => (await bandLevels(fresh, reopened)).layer).toBeLessThan(-55);
     expect((await bandLevels(fresh, reopened)).repitched).toBeGreaterThan(-35);
     await expect(button(reopened, "Pause")).toBeVisible();
@@ -180,15 +183,15 @@ test("a silent overdub adds no layer and stopping the loop cancels a pending tak
   await page.goto("/");
   const loop = await importTone(page, "solo.wav", 440);
   await button(loop, "Play").press("Enter");
-  await expect(button(loop, "Overdub")).toBeEnabled();
-  await button(loop, "Overdub").press("Enter");
-  await expect(page.getByText("No audio reached the overdub input.", { exact: true })).toBeVisible({ timeout: 6000 });
-  await expect(button(loop, "Undo overdub")).toHaveCount(0);
+  await expect(button(loop, "Add layer")).toBeEnabled();
+  await button(loop, "Add layer").press("Enter");
+  await expect(page.getByText("No audio captured. Play or check the selected input.", { exact: true })).toBeVisible({ timeout: 6000 });
+  await expect(button(loop, "Undo last layer")).toHaveCount(0);
   await expect(button(loop, "Pause")).toBeVisible();
 
-  await button(loop, "Overdub").press("Enter");
+  await button(loop, "Add layer").press("Enter");
   await expect(button(loop, "Cancel take")).toBeVisible();
   await button(loop, "Stop").press("Enter");
-  await expect(button(loop, "Overdub")).toBeDisabled();
+  await expect(button(loop, "Add layer")).toBeDisabled();
   await expect(button(loop, "Cancel take")).toHaveCount(0);
 });

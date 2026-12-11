@@ -1,5 +1,6 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import { makeToneWav } from "../fixtures/audio";
+import { expectRecordingSignal } from "../fixtures/recordingPreview";
 
 async function setUp(page: Page) {
   await page.goto("/");
@@ -43,11 +44,13 @@ test("manual capture records a playing mix into the same card and starts it loop
   await blank.getByRole("button", { name: "Start loop recording", exact: true }).click();
   await expect(blank.getByText("Recording loop…", { exact: true })).toBeVisible();
   await expect(backing.getByRole("button", { name: "Pause", exact: true })).toBeVisible();
-  await page.waitForTimeout(400);
+  await expect(blank).toHaveAttribute("data-capture-phase", "recording");
+  await expectRecordingSignal(blank, 0.4);
   await blank.getByRole("button", { name: "Stop and loop", exact: true }).click();
 
   const loop = captured(page);
   await expect(loop.getByRole("button", { name: "Pause", exact: true })).toBeVisible();
+  await expect(loop.getByRole("group", { name: "Recording preview", exact: true })).toHaveCount(0);
   await expect(page.locator(".sound-thing")).toHaveCount(2);
   await expect(loop.getByRole("combobox", { name: "Mode" })).toHaveValue("loop");
   const take = await loopDuration(page, loop);
@@ -108,6 +111,7 @@ test("cancelling a loop take releases capture and keeps other cards playing", as
   await expect(blank.getByText("Recording loop…", { exact: true })).toBeVisible();
   await blank.getByRole("button", { name: "Cancel take", exact: true }).click();
   await expect(blank.getByText("Record loop", { exact: true })).toBeVisible();
+  await expect(blank.getByRole("group", { name: "Recording preview", exact: true })).toHaveCount(0);
   await expect(captured(page)).toHaveCount(0);
   await expect(backing.getByRole("button", { name: "Pause", exact: true })).toBeVisible();
 });
@@ -137,6 +141,7 @@ test("audio-input capture leaves the input unmonitored and releases the stream",
   await hearTone(page, 440);
   await backing.getByRole("button", { name: "Stop", exact: true }).press("Enter");
   await expect.poll(() => page.evaluate(() => window.__soundthingTest!.rms())).toBeLessThan(0.001);
+  await expectRecordingSignal(blank);
   await blank.getByRole("button", { name: "Stop and loop", exact: true }).click();
   await expect(captured(page).getByRole("button", { name: "Pause", exact: true })).toBeVisible();
   await hearTone(page, 660);

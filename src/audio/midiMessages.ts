@@ -19,3 +19,11 @@ export function parseMidiControlChange(data: Uint8Array) {
   if (status >> 4 !== 0xB || number > 119 || value > 127) return null;
   return { channel: (status & 15) + 1, number, value };
 }
+
+export function parseMidiPitchBend(data: Uint8Array) {
+  if (data.length !== 3) return null;
+  const [status, low, high] = data;
+  if (status >> 4 !== 0xE || low > 127 || high > 127) return null;
+  const offset = (low | high << 7) - 8192;
+  return { channel: (status & 15) + 1, position: offset / (offset < 0 ? 8192 : 8191) };
+}

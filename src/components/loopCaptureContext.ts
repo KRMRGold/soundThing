@@ -7,6 +7,7 @@ export const loopCaptureContext = createContext<Omit<ReturnType<typeof useLoopCa
   inputs: OverdubInput[];
 }>({
   status: null,
+  notice: null,
   inputs: [],
   start: async () => {},
   cancel: () => {},

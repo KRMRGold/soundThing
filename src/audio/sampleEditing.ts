@@ -11,6 +11,8 @@ export type AudioRegion = {
 export const maxParts = 64;
 export const maxSilenceMs = 10_000;
 export type SilenceInsertion = { lengthMs: number; smoothEdges: boolean } & ({ at: number } | { afterRegion: number });
+export type SilenceEdit = SilenceInsertion | { silenceSelection: true; smoothEdges: boolean };
+export type AudioEdit = SilenceEdit | "keep-selection" | "reverse";
 const renderRate = 48_000;
 
 export function createSilence(lengthMs: number) {
@@ -30,38 +32,32 @@ export function splitForSilence(region: AudioRegion, at: number) {
   ];
 }
 
-export function insertionPoint(parts: AudioRegion[], after: number) {
-  return parts.slice(0, after + 1).reduce((time, part) => time + (part.end - part.start), 0);
-}
-
 export function splitSequenceForSilence(parts: AudioRegion[], at: number) {
+  if (!Number.isFinite(at) || at < 0) throw new Error("Choose a gap position within the audio.");
+  if (at < 1 / renderRate) return { parts, after: -1 };
   let elapsed = 0;
   for (const [index, part] of parts.entries()) {
     const end = elapsed + part.end - part.start;
-    if (Math.abs(at - end) < 1 / renderRate && index + 1 < parts.length) return { parts, after: index };
+    if (Math.abs(at - end) < 1 / renderRate) return { parts, after: index };
     if (at < end) {
       const split = splitForSilence(part, part.start + at - elapsed);
       return { parts: [...parts.slice(0, index), ...split, ...parts.slice(index + 1)], after: index };
     }
     elapsed = end;
   }
-  throw new Error("Choose a point inside the audio to insert silence.");
+  throw new Error("Choose a gap position within the audio.");
 }
 
 export function joinWithSilence(parts: AudioRegion[], after: number, gap: AudioRegion, smoothEdges: boolean) {
-  if (!Number.isInteger(after) || after < 0 || after >= parts.length - 1) {
+  if (!Number.isInteger(after) || after < -1 || after >= parts.length) {
     throw new Error("Choose the regions around the silence.");
   }
   if (parts.length >= maxParts) throw new Error(`A card can hold up to ${maxParts} regions.`);
-  const previous = parts[after];
-  const next = parts[after + 1];
-  return [
-    ...parts.slice(0, after),
-    smoothEdges ? { ...previous, fadeOut: true } : previous,
-    gap,
-    smoothEdges ? { ...next, fadeIn: true } : next,
-    ...parts.slice(after + 2),
-  ];
+  const next = parts.slice();
+  if (smoothEdges && next[after]) next[after] = { ...next[after], fadeOut: true };
+  if (smoothEdges && next[after + 1]) next[after + 1] = { ...next[after + 1], fadeIn: true };
+  next.splice(after + 1, 0, gap);
+  return next;
 }
 
 export function isAudioRegion(value: unknown): value is AudioRegion {
@@ -96,6 +92,51 @@ export function encodeWave(channels: readonly Float32Array[], sampleRate: number
     }
   }
   return new Blob([data], { type: "audio/wav" });
+}
+
+export function renderSilencedAudio(audio: AudioBuffer, start: number, end: number, smoothEdges: boolean,
+  clipStart = 0, clipEnd = audio.duration) {
+  const rate = audio.sampleRate;
+  const from = Math.round(clipStart * rate);
+  const to = Math.min(audio.length, Math.round(clipEnd * rate));
+  if (from >= to) throw new Error("The selected audio is too short to silence.");
+  const first = Math.max(0, Math.min(to - from, Math.round(start * rate) - from));
+  const last = Math.max(first, Math.min(to - from, Math.round(end * rate) - from));
+  const fade = smoothEdges ? Math.round(rate * 0.003) : 0;
+  const channels = Array.from({ length: audio.numberOfChannels }, (_, index) => {
+    const samples = audio.getChannelData(index).slice(from, to);
+    samples.fill(0, first, last);
+    for (let offset = 0; offset < fade; offset++) {
+      if (first - 1 - offset >= 0) samples[first - 1 - offset] *= offset / fade;
+      if (last + offset < samples.length) samples[last + offset] *= offset / fade;
+    }
+    return samples;
+  });
+  return encodeWave(channels, rate, true);
+}
+
+export function renderAudioRange(audio: AudioBuffer, start: number, end: number, reverse = false) {
+  const from = Math.max(0, Math.round(start * audio.sampleRate));
+  const to = Math.min(audio.length, Math.round(end * audio.sampleRate));
+  if (to <= from) throw new Error("The selected audio is too short to edit.");
+  const channels = Array.from({ length: audio.numberOfChannels }, (_, index) => {
+    const samples = audio.getChannelData(index).subarray(from, to);
+    return reverse ? samples.slice().reverse() : samples;
+  });
+  return encodeWave(channels, audio.sampleRate, true);
+}
+
+export function rebaseAudioParts(parts: AudioRegion[], sourceId: string, start: number, duration: number, reverse: boolean) {
+  let elapsed = 0;
+  const rebased: AudioRegion[] = [];
+  for (const [index, part] of parts.entries()) {
+    const from = Math.max(0, elapsed - start);
+    elapsed += Math.max(1, Math.round((part.end - part.start) * renderRate)) / renderRate;
+    const to = index === parts.length - 1 ? duration : Math.min(duration, elapsed - start);
+    if (to <= from) continue;
+    rebased.push({ sourceId, name: part.name, start: reverse ? duration - to : from, end: reverse ? duration - from : to });
+  }
+  return reverse ? rebased.reverse() : rebased;
 }
 
 export async function generateWave(shape: WaveShape, drawing: Float32Array, seconds: number, frequency: number) {

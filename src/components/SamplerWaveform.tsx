@@ -1,5 +1,6 @@
 import { useCallback, useLayoutEffect, useRef, useState, type PointerEvent } from "react";
 import { drawWaveform } from "../audio/waveform";
+import { fitSampleFades, type SampleFades } from "../audio/playback";
 
 const playheads = new Map<Element, () => void>();
 const visiblePlayheads = new Set<() => void>();
@@ -50,12 +51,19 @@ type SamplerWaveformProps = {
   duration: number;
   sampleStart: number;
   sampleEnd: number;
+  fades?: SampleFades;
   playing: boolean;
   paused: boolean;
+  active?: boolean;
+  activeSlices?: (Region & { index: number })[];
+  viewSwitch?: { label: string; onClick: () => void };
   readPlayhead: () => number | null;
   onRegionChange: (region: Region) => void;
+  onDragRegion?: (transfer: DataTransfer) => void;
+  readOnly?: boolean;
   slices?: {
     starts: number[];
+    end: number;
     active: number;
     onInsert?: (time: number) => void;
     onSelect: (index: number) => void;
@@ -70,10 +78,16 @@ export default function SamplerWaveform({
   duration,
   sampleStart,
   sampleEnd,
+  fades,
   playing,
   paused,
+  active,
+  activeSlices,
+  viewSwitch,
   readPlayhead,
   onRegionChange,
+  onDragRegion,
+  readOnly,
   slices,
 }: SamplerWaveformProps) {
   const [draft, setDraft] = useState<Region | null>(null);
@@ -203,7 +217,19 @@ export default function SamplerWaveform({
       return;
     }
     if (panDrag.current) return;
-    if (slices || event.button !== 0 || duration <= 0) return;
+    if (event.button !== 0 || duration <= 0) return;
+    if ((event.target as Element).closest(".waveform-region-grip") || readOnly) return;
+    if (slices) {
+      const time = positionAt(event.clientX);
+      if (time < slices.end) {
+        for (let index = slices.starts.length - 1; index >= 0; index--) {
+          if (slices.starts[index] > time) continue;
+          slices.onSelect(index);
+          break;
+        }
+      }
+      return;
+    }
     const target = (event.target as HTMLElement).closest<HTMLElement>("[data-edge]");
     const kind = target?.dataset.edge === "start"
       ? "start"
@@ -299,19 +325,24 @@ export default function SamplerWaveform({
   }
 
   const percent = (seconds: number) => ((seconds - viewStart) / viewLength) * 100;
+  const { fadeIn, fadeOut } = fitSampleFades(fades ?? {}, region.sampleEnd - region.sampleStart);
   const startPercent = Math.max(0, Math.min(100, percent(sliceDraft && sliceDraft.index === slices?.active ? sliceDraft.time : region.sampleStart)));
   const endPercent = Math.max(0, Math.min(100, percent(sliceDraft && sliceDraft.index === (slices?.active ?? -2) + 1 ? sliceDraft.time : region.sampleEnd)));
   const timeLabel = (seconds: number) => `${seconds.toFixed(viewLength < 0.01 ? 5 : viewLength < 1 ? 3 : 2)}s`;
+  const hasSelection = !slices || slices.active >= 0;
+  const activity = activeSlices ?? (active ? [{ sampleStart, sampleEnd, index: undefined }] : []);
 
   return (
     <div className="waveform-panel nodrag nopan nowheel">
       <div
         ref={waveformRef}
-        className={`waveform-editor${expanded ? " waveform-expanded" : ""}`}
+        className={`waveform-editor${expanded ? " waveform-expanded" : ""}${slices ? " slice-editor" : ""}`}
         role="group"
-        aria-label={slices ? "Drum slices" : "Sample playback region. Drag across the waveform to select a region, or drag either boundary."}
+        aria-label={slices ? "Drum slices" : readOnly ? "Pad sample region" : "Sample playback region. Drag across the waveform to select a region, or drag either boundary."}
+        aria-description={slices?.onInsert ? "Double-click to add a slice." : undefined}
         onDoubleClick={slices?.onInsert ? (event) => slices.onInsert?.(positionAt(event.clientX)) : undefined}
         data-panning={panning || undefined}
+        data-playing={activity.length > 0 || undefined}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={finishPointer}
@@ -319,31 +350,53 @@ export default function SamplerWaveform({
         onLostPointerCapture={cancelPointer}
       >
         <canvas ref={canvasRef} className="waveform-samples" aria-hidden="true" />
-        <div className="waveform-outside left" style={{ width: `${startPercent}%` }} />
-        <div
-          className="waveform-selection"
-          style={{ left: `${startPercent}%`, width: `${Math.max(0, endPercent - startPercent)}%` }}
-        />
-        <div className="waveform-outside right" style={{ left: `${endPercent}%` }} />
+        {hasSelection && <>
+          <div className="waveform-outside left" style={{ width: `${startPercent}%` }} />
+          <div className="waveform-selection"
+            style={{ left: `${startPercent}%`, width: `${Math.max(0, endPercent - startPercent)}%` }} />
+          <div className="waveform-outside right" style={{ left: `${endPercent}%` }} />
+        </>}
+        {activity.map(({ index, sampleStart, sampleEnd }) => {
+          const left = Math.max(0, percent(sampleStart));
+          const right = Math.min(100, percent(sampleEnd));
+          if (right <= left) return null;
+          return <div key={index ?? "region"} className="waveform-activity" aria-hidden="true"
+            data-playing-slice={index === undefined ? undefined : index + 1} style={{ left: `${left}%`, width: `${right - left}%` }} />;
+        })}
+        {fadeIn > 0 && <div className="waveform-fade in" aria-hidden="true"
+          style={{ left: `${percent(region.sampleStart)}%`, width: `${100 * fadeIn / viewLength}%` }} />}
+        {fadeOut > 0 && <div className="waveform-fade out" aria-hidden="true"
+          style={{ left: `${percent(region.sampleEnd - fadeOut)}%`, width: `${100 * fadeOut / viewLength}%` }} />}
+        {hasSelection && onDragRegion && !draft && !sliceDraft && endPercent > startPercent && <span
+          className="waveform-region-grip" draggable aria-label={slices ? "Drag selected slice" : "Drag selected audio"}
+          title="Drag this region to a card, pad, or the canvas"
+          style={{ left: `${startPercent}%`, width: `${endPercent - startPercent}%` }}
+          onDragStart={(event) => { event.stopPropagation(); onDragRegion(event.dataTransfer); }} />}
         {(playing || paused) && <div ref={playheadRef} className="waveform-playhead" aria-hidden="true" />}
         {slices?.starts.map((start, index) => {
           const time = sliceDraft?.index === index ? sliceDraft.time : start;
           if (time < viewStart || time > viewEnd) return null;
           return <button type="button" key={index} className={`slice-marker${index === slices.active ? " active" : ""}`}
-            aria-label={`Slice ${index + 1} marker`} title={`${start.toFixed(3)}s${index ? " · Drag to move" : ""}`}
-            style={{ left: `${percent(time)}%` }}
+            aria-label={`Slice ${index + 1} marker`} title={`${start.toFixed(3)}s · Drag to move`}
+            style={{ left: `clamp(7px, ${percent(time)}%, calc(100% - 7px))` }}
+            aria-pressed={index === slices.active}
             onDoubleClick={(event) => event.stopPropagation()}
             onPointerDown={(event) => {
               if (event.button !== 0) return;
               event.stopPropagation();
               slices.onSelect(index);
-              if (index === 0) return;
               sliceDrag.current = { index, pointer: event.pointerId, time: start, moved: false };
               waveformRef.current?.setPointerCapture(event.pointerId);
               event.preventDefault();
             }}
             onKeyDown={(event) => {
-              if (index === 0 || (event.key !== "ArrowLeft" && event.key !== "ArrowRight")) return;
+              if (event.key === "Enter" || event.key === " ") {
+                event.preventDefault();
+                event.stopPropagation();
+                slices.onSelect(index);
+                return;
+              }
+              if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
               event.preventDefault();
               event.stopPropagation();
               slices.onSelect(index);
@@ -351,19 +404,19 @@ export default function SamplerWaveform({
               slices.onMove(index, slices.clamp(index, start + (event.key === "ArrowLeft" ? -step : step)));
             }}>{index + 1}</button>;
         })}
-        {!slices && region.sampleStart >= viewStart && region.sampleStart <= viewEnd && <button
+        {!slices && !readOnly && region.sampleStart >= viewStart && region.sampleStart <= viewEnd && <button
           type="button"
           className="waveform-handle start"
           data-edge="start"
-          style={{ left: `${startPercent}%` }}
+          style={{ left: `clamp(4px, ${startPercent}%, calc(100% - 4px))` }}
           aria-label="Drag sample start"
           tabIndex={-1}
         />}
-        {!slices && region.sampleEnd >= viewStart && region.sampleEnd <= viewEnd && <button
+        {!slices && !readOnly && region.sampleEnd >= viewStart && region.sampleEnd <= viewEnd && <button
           type="button"
           className="waveform-handle end"
           data-edge="end"
-          style={{ left: `${endPercent}%` }}
+          style={{ left: `clamp(4px, ${endPercent}%, calc(100% - 4px))` }}
           aria-label="Drag sample end"
           tabIndex={-1}
         />}
@@ -391,10 +444,13 @@ export default function SamplerWaveform({
         <span>{timeLabel(viewEnd)}</span>
       </div>
       <div className="waveform-tools" role="group" aria-label="Waveform view">
+        {viewSwitch && <button type="button" className="waveform-switch" onClick={viewSwitch.onClick}>{viewSwitch.label}</button>}
         <button type="button" aria-label="Zoom waveform out" title="Zoom out" onClick={() => changeZoom(2)} disabled={!zoomed}>−</button>
         <button type="button" aria-label="Zoom waveform in" title="Zoom in" onClick={() => changeZoom(0.5)} disabled={!audio || viewLength <= minView}>+</button>
-        <button type="button" title="Zoom to the selected region" onClick={() => setView({ start: sampleStart, length: sampleEnd - sampleStart })} disabled={!audio || (sampleStart === 0 && sampleEnd === duration)}>Region</button>
-        <button type="button" title="Show the full sample" onClick={() => setView(null)} disabled={!zoomed}>Full</button>
+        <button type="button" onClick={() => setView({ start: sampleStart, length: sampleEnd - sampleStart })}
+          disabled={!audio || !hasSelection || (sampleStart === 0 && sampleEnd === duration)}>{slices ? "Zoom to slice" : "Zoom to selection"}</button>
+        <button type="button" title="Fit the entire waveform and keep the selection" aria-pressed={!zoomed}
+          onClick={() => setView(null)} disabled={!zoomed}>Full</button>
         <button type="button" aria-label="Expand waveform" aria-pressed={expanded} title={expanded ? "Shrink waveform" : "Expand waveform"} onClick={() => setExpanded((value) => !value)}>↕</button>
       </div>
     </div>

@@ -1,13 +1,19 @@
 import { useCallback, useEffect, useRef, type RefObject } from "react";
-import { createNoteVoiceBank, isAudioEngineRunning, resumeAudioEngine, stopDrumRack, triggerDrumPad, type DrumTarget } from "./engine";
-import { firstPadNote, padKeys, padsPerPage } from "./drumRack";
-import type { InstrumentSettings } from "./instrumentSettings";
+import { createInstrumentVoiceBank, isAudioEngineRunning, resumeAudioEngine, stopDrumRack, triggerDrumPad, type DrumTarget } from "./engine";
+import { midiNoteForPad, padForMidiNote, padKeys, padsPerPage, padUsesGate, rackPadCount } from "./drumRack";
+import { instrumentRanges, type InstrumentSettings } from "./instrumentSettings";
 import type { MidiNote } from "./midiMessages";
+import { instrumentKeys, pitchBendRange, updateNoteInput } from "./noteInputFeedback";
+import type { SampleFades } from "./playback";
 
-type Bank = ReturnType<typeof createNoteVoiceBank>;
-type Press = { released: boolean; voice?: ReturnType<Bank["noteOn"]> };
+type Bank = ReturnType<typeof createInstrumentVoiceBank>;
+type Press = { note: number; gated: boolean; released: boolean; release?: () => void };
 
-export type InstrumentTarget = {
+function heldNotes(held: Map<string, Press[]>) {
+  return [...held.values()].flatMap((entries) => entries.map((entry) => entry.note));
+}
+
+export type InstrumentTarget = SampleFades & {
   id: string;
   sourceId: string;
   sampleStart: number;
@@ -16,8 +22,23 @@ export type InstrumentTarget = {
   instrument: InstrumentSettings;
 };
 
-const keys = ["KeyA", "KeyW", "KeyS", "KeyE", "KeyD", "KeyF", "KeyT", "KeyG", "KeyY", "KeyH", "KeyU", "KeyJ", "KeyK"];
+const keys = instrumentKeys.map((key) => `Key${key}`);
 const drumKeys = padKeys.map((key) => /[0-9]/.test(key) ? `Digit${key}` : `Key${key}`);
+const instrumentVoiceFields = [...Object.keys(instrumentRanges), "hold"] as (keyof InstrumentSettings)[];
+
+export function canRetuneInstrument(previous: InstrumentTarget | DrumTarget | null, next: InstrumentTarget | DrumTarget | null): next is InstrumentTarget {
+  return Boolean(previous && next && "instrument" in previous && "instrument" in next
+    && previous.id === next.id && previous.sourceId === next.sourceId && previous.volumeDb === next.volumeDb
+    && previous.sampleStart === next.sampleStart && previous.sampleEnd === next.sampleEnd
+    && previous.fadeIn === next.fadeIn && previous.fadeOut === next.fadeOut
+    && instrumentVoiceFields.every((key) => previous.instrument[key] === next.instrument[key]));
+}
+
+export function openInstrumentBank({ id, sourceId, instrument, fadeIn, fadeOut, sampleStart, sampleEnd, volumeDb }: InstrumentTarget) {
+  return createInstrumentVoiceBank(id, sourceId, {
+    ...instrument, loop: instrument.hold === "loop", fadeIn, fadeOut, sampleStart, sampleEnd, volumeDb,
+  });
+}
 
 export function useInstrumentPlayer(busy: RefObject<boolean>, onError: (message: string) => void) {
   const target = useRef<InstrumentTarget | DrumTarget | null>(null);
@@ -25,15 +46,32 @@ export function useInstrumentPlayer(busy: RefObject<boolean>, onError: (message:
   const bank = useRef<Bank | null>(null);
   const held = useRef(new Map<string, Press[]>());
   const generation = useRef(0);
+  const bend = useRef(0);
+
+  const onMidiPitchBend = useCallback((position: number) => {
+    if (!target.current || !("instrument" in target.current)) return;
+    bend.current = position * pitchBendRange;
+    bank.current?.setPitchBend(bend.current);
+  }, []);
 
   const releaseAll = useCallback(() => {
     generation.current += 1;
     held.current.clear();
+    bend.current = 0;
+    bank.current?.setPitchBend(0);
     bank.current?.releaseAll();
-    if (target.current && "rack" in target.current) stopDrumRack(target.current.id);
+    if (target.current) {
+      updateNoteInput(target.current.id);
+      if ("rack" in target.current) stopDrumRack(target.current.id);
+    }
   }, []);
 
   const setTarget = useCallback((next: InstrumentTarget | DrumTarget | null) => {
+    if (canRetuneInstrument(target.current, next)) {
+      target.current = next;
+      bank.current?.setTuning(next.instrument.tune ?? 0);
+      return;
+    }
     releaseAll();
     bank.current?.dispose();
     bank.current = null;
@@ -46,34 +84,44 @@ export function useInstrumentPlayer(busy: RefObject<boolean>, onError: (message:
     if (!press) return;
     if (presses?.length === 0) held.current.delete(key);
     press.released = true;
-    press.voice?.release();
+    press.release?.();
+    if (target.current) updateNoteInput(target.current.id, { held: heldNotes(held.current) });
   }, []);
 
   const noteOn = useCallback((key: string, note: number, velocity: number, keyboard: boolean) => {
     const current = target.current;
     if (!current || busy.current || document.visibilityState === "hidden") return;
+    const padIndex = padForMidiNote(note);
+    if ("rack" in current && (padIndex < 0 || padIndex >= rackPadCount(current.rack))) return;
     const running = isAudioEngineRunning();
     if (!running && !keyboard && !navigator.userActivation?.hasBeenActive) return;
     const previousGeneration = generation.current;
-    const press: Press = { released: false };
-    if ("instrument" in current && current.instrument.hold === "loop") {
-      const presses = held.current.get(key) ?? [];
-      presses.push(press);
-      held.current.set(key, presses);
-    }
+    const gated = "rack" in current
+      ? padUsesGate(current.rack, current.rack.samples?.[padIndex] ?? current.rack.pads[padIndex])
+      : current.instrument.hold !== "play-through";
+    const press: Press = { note, gated, released: false };
+    const presses = gated ? held.current.get(key) ?? [] : [];
+    presses.push(press);
+    held.current.set(key, presses);
+    updateNoteInput(current.id, {
+      held: heldNotes(held.current),
+      last: { note, ...(keyboard && { key: key.replace(/^(Key|Digit)/, "") }) },
+    });
     function start() {
-      if (!current || press.released || busy.current || previousGeneration !== generation.current) return;
+      const active = target.current;
+      if (!active || (press.gated && press.released) || busy.current || previousGeneration !== generation.current) return;
       try {
-        if ("rack" in current) {
-          triggerDrumPad(current, note - firstPadNote, velocity);
+        if ("rack" in active) {
+          press.release = triggerDrumPad(active, padIndex, velocity);
           return;
         }
-        const { instrument } = current;
-        bank.current ??= createNoteVoiceBank(current.sourceId, {
-          ...instrument, loop: instrument.hold === "loop",
-          sampleStart: current.sampleStart, sampleEnd: current.sampleEnd, volumeDb: current.volumeDb,
-        }, current.id);
-        press.voice = bank.current.noteOn(note, 1 - instrument.velocitySensitivity * (1 - velocity));
+        const { instrument } = active;
+        if (!bank.current) {
+          bank.current = openInstrumentBank(active);
+          bank.current.setPitchBend(bend.current);
+        }
+        const voice = bank.current.noteOn(note, 1 - instrument.velocitySensitivity * (1 - velocity));
+        if (press.gated) press.release = voice.release;
       } catch (error) {
         onError(error instanceof Error ? error.message : "The instrument could not play.");
       }
@@ -96,13 +144,13 @@ export function useInstrumentPlayer(busy: RefObject<boolean>, onError: (message:
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
       if (event.defaultPrevented || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey
-        || (event.target instanceof Element && event.target.closest("input, select, textarea, [contenteditable]"))
+        || (event.target instanceof Element && event.target.closest("input:not([type=range]), select, textarea, [contenteditable]"))
         || !target.current || busy.current) return;
       const isDrum = "rack" in target.current;
       const index = (isDrum ? drumKeys : keys).indexOf(event.code);
       if (index < 0) return;
       event.preventDefault();
-      if (!event.repeat) noteOn(event.code, (isDrum ? firstPadNote + padPage.current * padsPerPage : 60) + index, 0.8, true);
+      if (!event.repeat) noteOn(event.code, isDrum ? midiNoteForPad(padPage.current * padsPerPage + index) : 60 + index, 0.8, true);
     }
     function onKeyUp(event: KeyboardEvent) { noteOff(event.code); }
     function onVisibilityChange() { if (document.visibilityState === "hidden") releaseAll(); }
@@ -122,5 +170,5 @@ export function useInstrumentPlayer(busy: RefObject<boolean>, onError: (message:
     };
   }, [busy, noteOff, noteOn, releaseAll, setTarget]);
 
-  return { onMidiNote, releaseAll, setTarget, padPage };
+  return { onMidiNote, onMidiPitchBend, releaseAll, setTarget, padPage };
 }

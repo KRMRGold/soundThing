@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { isAudioEngineRunning, resumeAudioEngine } from "./engine";
-import { parseMidiControlChange, parseMidiNote, type MidiNote } from "./midiMessages";
+import { parseMidiControlChange, parseMidiNote, parseMidiPitchBend, type MidiNote } from "./midiMessages";
 import { midiTriggerKey, type MidiTrigger } from "./loopMidi";
 
-export function useMidiInput(onNote: (note: MidiNote) => void, releaseNotes: () => void, onTrigger: (trigger: MidiTrigger) => boolean) {
+export function useMidiInput(onNote: (note: MidiNote) => void, releaseNotes: () => void, onTrigger: (trigger: MidiTrigger) => boolean,
+  onPitchBend: (position: number) => void) {
   const [access, setAccess] = useState<MIDIAccess | null>(null);
   const [inputs, setInputs] = useState<MIDIInput[]>([]);
   const [selected, setSelected] = useState("");
@@ -87,6 +88,8 @@ export function useMidiInput(onNote: (note: MidiNote) => void, releaseNotes: () 
         if (channel === 0 || channel === note.channel) onNote(note);
         return;
       }
+      const bend = parseMidiPitchBend(data);
+      if (bend && (channel === 0 || channel === bend.channel)) onPitchBend(bend.position);
       const control = parseMidiControlChange(data);
       if (!control) return;
       const trigger = { type: "cc" as const, channel: control.channel, number: control.number };
@@ -102,7 +105,7 @@ export function useMidiInput(onNote: (note: MidiNote) => void, releaseNotes: () 
       input.onmidimessage = null;
       releaseNotes();
     };
-  }, [channel, input, onNote, onTrigger, releaseNotes]);
+  }, [channel, input, onNote, onTrigger, onPitchBend, releaseNotes]);
 
   return { enabled: access !== null, enable, pending, error, inputs, input, setSelected, channel, setChannel };
 }

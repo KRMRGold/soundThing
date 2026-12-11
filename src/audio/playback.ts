@@ -1,4 +1,6 @@
-export type PlaybackSettings = {
+export type SampleFades = { fadeIn?: number; fadeOut?: number };
+
+export type PlaybackSettings = SampleFades & {
   playbackRate: number;
   volumeDb: number;
   loop: boolean;
@@ -7,6 +9,24 @@ export type PlaybackSettings = {
   loopStart: number;
   loopEnd: number;
 };
+
+export function normalizeSampleFades({ fadeIn, fadeOut }: SampleFades): SampleFades {
+  return {
+    ...(typeof fadeIn === "number" && Number.isFinite(fadeIn) && fadeIn > 0 && { fadeIn }),
+    ...(typeof fadeOut === "number" && Number.isFinite(fadeOut) && fadeOut > 0 && { fadeOut }),
+  };
+}
+
+export function validSampleFades({ fadeIn, fadeOut }: { fadeIn?: unknown; fadeOut?: unknown }) {
+  return [fadeIn, fadeOut].every((fade) => fade === undefined || (typeof fade === "number" && Number.isFinite(fade) && fade >= 0));
+}
+
+export function fitSampleFades({ fadeIn = 0, fadeOut = 0 }: SampleFades, length: number) {
+  const longest = Math.max(fadeIn, fadeOut);
+  if (fadeIn + fadeOut <= length) return { fadeIn, fadeOut };
+  const fractionIn = (fadeIn / longest) / (fadeIn / longest + fadeOut / longest);
+  return { fadeIn: length * fractionIn, fadeOut: length * (1 - fractionIn) };
+}
 
 type SampleRegion = Pick<PlaybackSettings, "loop" | "sampleStart" | "sampleEnd">;
 

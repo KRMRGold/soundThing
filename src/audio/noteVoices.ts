@@ -1,6 +1,7 @@
 import { prepareLoopBuffer } from "./loopBuffer";
+import { normalizeSampleFades, type SampleFades } from "./playback";
 
-export type NoteVoiceOptions = {
+export type NoteVoiceOptions = SampleFades & {
   rootNote?: number;
   sampleStart?: number;
   sampleEnd?: number;
@@ -11,14 +12,17 @@ export type NoteVoiceOptions = {
   sustain?: number;
   release?: number;
   volumeDb?: number;
+  tune?: number;
 };
 
 type Voice = {
   source: AudioBufferSourceNode;
+  baseRate: number;
   envelope: GainNode;
   startedAt: number;
   velocity: number;
   releaseAt: number;
+  releaseDuration: number;
   stolenAt: number;
 };
 
@@ -38,6 +42,8 @@ export class NoteVoiceBank {
   private readonly decay: number;
   private readonly sustain: number;
   private readonly release: number;
+  private tune: number;
+  private bend = 0;
   private readonly allocated = new Set<Voice>();
   private readonly connected = new Set<Voice>();
   private disposed = false;
@@ -47,20 +53,21 @@ export class NoteVoiceBank {
     audio: AudioBuffer,
     options: NoteVoiceOptions,
     private readonly onDispose?: () => void,
+    private readonly onActivityChange?: () => void,
   ) {
     const { rootNote = 60, sampleStart = 0, sampleEnd = audio.duration, loop = false,
-      polyphony = 8, attack = 0.005, decay = 0, sustain = 1, release = 0.05, volumeDb = 0 } = options;
+      polyphony = 8, attack = 0.005, decay = 0, sustain = 1, release = 0.05, volumeDb = 0, tune = 0 } = options;
     if (!isMidiNote(rootNote) || !Number.isSafeInteger(polyphony) || polyphony < 1) {
       throw new RangeError("Use a MIDI root note between 0 and 127 and a positive voice limit.");
     }
-    if (![sampleStart, sampleEnd, attack, decay, sustain, release, volumeDb].every(Number.isFinite)
+    if (![sampleStart, sampleEnd, attack, decay, sustain, release, volumeDb, tune].every(Number.isFinite)
       || sampleStart < 0 || sampleEnd > audio.duration || sampleStart >= sampleEnd
       || attack < 0 || decay < 0 || release < 0 || sustain < 0 || sustain > 1) {
       throw new RangeError("Use a valid sample region, level, and envelope.");
     }
 
     // Reuse the existing seam repair once per bank, never once per note.
-    const repaired = loop ? prepareLoopBuffer(audio, sampleStart, sampleEnd) : undefined;
+    const repaired = prepareLoopBuffer(audio, sampleStart, sampleEnd, { ...normalizeSampleFades(options), loop });
     const offset = repaired?.sourceOffset ?? 0;
     this.playable = repaired?.audio ?? audio;
     this.start = sampleStart - offset;
@@ -72,12 +79,40 @@ export class NoteVoiceBank {
     this.decay = decay;
     this.sustain = sustain;
     this.release = release;
+    this.tune = tune;
     this.output = context.createGain();
     this.output.gain.value = 10 ** (volumeDb / 20);
   }
 
   get activeVoiceCount() {
     return this.connected.size;
+  }
+
+  get isDisposed() {
+    return this.disposed;
+  }
+
+  setPitchBend(semitones: number) {
+    if (!Number.isFinite(semitones)) return;
+    this.bend = semitones;
+    this.updatePitch();
+  }
+
+  setTuning(semitones: number) {
+    if (!Number.isFinite(semitones) || this.tune === semitones) return;
+    this.tune = semitones;
+    this.updatePitch();
+  }
+
+  private updatePitch() {
+    const ratio = this.pitchRatio();
+    for (const voice of this.connected) {
+      voice.source.playbackRate.setTargetAtTime(voice.baseRate * ratio, this.context.currentTime, 0.005);
+    }
+  }
+
+  private pitchRatio() {
+    return 2 ** ((this.tune + this.bend) / 12);
   }
 
   private audioTime(when: number) {
@@ -95,7 +130,8 @@ export class NoteVoiceBank {
     const source = this.context.createBufferSource();
     const envelope = this.context.createGain();
     source.buffer = this.playable;
-    source.playbackRate.value = 2 ** ((note - this.rootNote) / 12);
+    const baseRate = 2 ** ((note - this.rootNote) / 12);
+    source.playbackRate.value = baseRate * this.pitchRatio();
     source.loop = this.loop;
     source.loopStart = this.start;
     source.loopEnd = this.end;
@@ -108,7 +144,7 @@ export class NoteVoiceBank {
     source.connect(envelope);
     envelope.connect(this.output);
 
-    const voice = { source, envelope, startedAt, velocity, releaseAt: Infinity, stolenAt: Infinity };
+    const voice = { source, baseRate, envelope, startedAt, velocity, releaseAt: Infinity, releaseDuration: this.release, stolenAt: Infinity };
     source.onended = () => this.disconnect(voice);
     try {
       source.start(startedAt, this.start, this.loop ? undefined : this.end - this.start);
@@ -125,16 +161,18 @@ export class NoteVoiceBank {
     }
     this.allocated.add(voice);
     this.connected.add(voice);
+    if (this.connected.size === 1) this.onActivityChange?.();
     return { startedAt, release: (at = this.context.currentTime) => this.releaseVoice(voice, this.audioTime(at)) };
   }
 
   private releaseEnd(voice: Voice) {
-    return voice.releaseAt <= voice.startedAt ? voice.releaseAt : voice.releaseAt + this.release;
+    return voice.releaseAt <= voice.startedAt ? voice.releaseAt : voice.releaseAt + voice.releaseDuration;
   }
 
-  private releaseVoice(voice: Voice, when: number) {
+  private releaseVoice(voice: Voice, when: number, duration = this.release) {
     if (!this.connected.has(voice) || when >= Math.min(voice.releaseAt, voice.stolenAt)) return;
     voice.releaseAt = when;
+    voice.releaseDuration = duration;
     if (when > voice.startedAt) {
       const gain = voice.envelope.gain;
       gain.cancelScheduledValues(when);
@@ -148,7 +186,7 @@ export class NoteVoiceBank {
         if (elapsed === this.attack && this.attack > 0) gain.linearRampToValueAtTime(voice.velocity, when);
         gain.setValueAtTime(voice.velocity * this.sustain, when);
       }
-      if (this.release > 0) gain.linearRampToValueAtTime(0, this.releaseEnd(voice));
+      if (duration > 0) gain.linearRampToValueAtTime(0, this.releaseEnd(voice));
     }
     voice.source.stop(Math.min(voice.stolenAt, this.releaseEnd(voice)));
   }
@@ -158,12 +196,26 @@ export class NoteVoiceBank {
     for (const voice of this.connected) this.releaseVoice(voice, at);
   }
 
+  choke() {
+    const time = this.context.currentTime;
+    for (const voice of this.connected) {
+      if (voice.releaseAt > time) this.releaseVoice(voice, time, 0.005);
+      else if (this.releaseEnd(voice) > time + 0.005 && voice.stolenAt > time + 0.005) {
+        const gain = voice.envelope.gain;
+        gain.cancelAndHoldAtTime(time);
+        gain.linearRampToValueAtTime(0, time + 0.005);
+        voice.releaseDuration = time + 0.005 - voice.releaseAt;
+        voice.source.stop(time + 0.005);
+      }
+    }
+  }
+
   private disconnect(voice: Voice) {
     voice.source.onended = null;
     voice.source.disconnect();
     voice.envelope.disconnect();
     this.allocated.delete(voice);
-    this.connected.delete(voice);
+    if (this.connected.delete(voice) && this.connected.size === 0) this.onActivityChange?.();
   }
 
   dispose() {

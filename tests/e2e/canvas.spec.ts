@@ -135,10 +135,10 @@ test("box selection moves the selected cards together and an unselected card on 
   expect(grouped[2]).toEqual(before[2]);
 
   const singleStart = await center(nodes.nth(2).locator(".sound-thing-heading"));
-  await drag(page, singleStart, { x: singleStart.x - 96, y: singleStart.y + 34 });
+  await drag(page, singleStart, { x: singleStart.x + 72, y: singleStart.y + 34 });
   const single = await translations(nodes);
   expect(single.slice(0, 2)).toEqual(grouped.slice(0, 2));
-  expect(single[2].x).toBeLessThan(grouped[2].x - 30);
+  expect(single[2].x).toBeGreaterThan(grouped[2].x + 30);
   expect(single[2].y).toBeGreaterThan(grouped[2].y + 10);
 });
 
@@ -196,6 +196,9 @@ test("middle-drag pans the viewport without changing the selected cards", async 
 test("waveform, settings and transport interactions stay inside the sound card", async ({ page }) => {
   const nodes = cards(page);
   const card = nodes.first();
+  const bounds = (await card.boundingBox())!;
+  expect(bounds.height / bounds.width).toBeGreaterThanOrEqual(0.8);
+  expect(bounds.height / bounds.width).toBeLessThanOrEqual(1.2);
   const before = await translations(nodes);
   const beforeView = await viewport(page);
   const waveform = card.getByRole("group", { name: /sample playback region/i });
@@ -207,12 +210,23 @@ test("waveform, settings and transport interactions stay inside the sound card",
   await expect(page.locator(".react-flow__selection")).toHaveCount(0);
   await page.mouse.up();
   expect(Number(await card.getByRole("slider", { name: "Start" }).inputValue())).toBeGreaterThan(0.4);
+  const end = card.getByRole("slider", { name: "End" });
+  const endCenter = await center(end);
+  const beforeEnd = Number(await end.inputValue());
+  await drag(page, endCenter, { x: endCenter.x, y: endCenter.y - 16 });
+  expect(Number(await end.inputValue())).toBeGreaterThan(beforeEnd);
 
   const rate = card.getByRole("slider", { name: "Rate" });
   const rateBounds = (await rate.boundingBox())!;
   const rateCenter = await center(rate);
   await drag(page, rateCenter, { x: rateBounds.x + rateBounds.width * 0.85, y: rateCenter.y });
   expect(Number(await rate.inputValue())).toBeGreaterThan(1.2);
+  const level = card.getByRole("slider", { name: "Level" });
+  const levelCenter = await center(level);
+  await drag(page, levelCenter, { x: levelCenter.x, y: levelCenter.y + 26 });
+  expect(Number(await level.inputValue())).toBeLessThan(-6);
+  await level.press("End");
+  await expect(level).toHaveValue("0");
   await card.getByRole("combobox", { name: "Mode" }).selectOption("loop");
   await card.getByRole("button", { name: "Play", exact: true }).click();
   await expect(card.getByRole("button", { name: "Pause", exact: true })).toBeVisible();

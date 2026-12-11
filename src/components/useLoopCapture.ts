@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { startLoopCapture, type LoopCaptureSettings, type LoopTake } from "../audio/loopCapture";
+import type { RecordingPreviewSource } from "../audio/recordingMonitor";
 
 type Phase = "preparing" | "waiting" | "recording" | "finishing" | "retry";
-export type CaptureStatus = { cardId: string; phase: Phase; fixed: boolean; overdub: boolean };
+export type CaptureStatus = { cardId: string; phase: Phase; fixed: boolean; overdub: boolean; preview?: RecordingPreviewSource };
 
 type Capture = Omit<CaptureStatus, "phase"> & {
   controller: AbortController;
@@ -12,16 +13,17 @@ type Capture = Omit<CaptureStatus, "phase"> & {
   take?: LoopTake;
 };
 
-function captureStatus({ cardId, fixed, overdub }: Capture, phase: Phase): CaptureStatus {
-  return { cardId, fixed, overdub, phase };
+function captureStatus({ cardId, fixed, overdub, preview }: Capture, phase: Phase): CaptureStatus {
+  return { cardId, fixed, overdub, phase, ...(phase === "recording" && { preview }) };
 }
 
 export function useLoopCapture(
-  saveTake: (id: string, take: LoopTake) => Promise<boolean>,
+  saveTake: (id: string, take: LoopTake) => Promise<boolean | string>,
   onError: (message: string) => void,
 ) {
   const active = useRef<Capture | null>(null);
   const [status, setStatus] = useState<CaptureStatus | null>(null);
+  const [notice, setNotice] = useState<{ cardId: string; text: string } | null>(null);
 
   const cancel = useCallback(() => {
     const capture = active.current;
@@ -47,6 +49,7 @@ export function useLoopCapture(
     if (saved) {
       active.current = null;
       setStatus(null);
+      if (typeof saved === "string") setNotice({ cardId: capture.cardId, text: saved });
     } else setStatus(captureStatus(capture, "retry"));
   }, [saveTake]);
 
@@ -58,11 +61,13 @@ export function useLoopCapture(
       sourceCardId: settings.source === "card" ? settings.sourceCardId : undefined,
     };
     active.current = capture;
+    setNotice(null);
     setStatus(captureStatus(capture, "preparing"));
     try {
-      const recorder = await startLoopCapture(settings, capture.controller.signal, () => {
+      const recorder = await startLoopCapture(settings, capture.controller.signal, (preview) => {
         if (active.current === capture) {
           capture.recording = true;
+          capture.preview = preview;
           setStatus(captureStatus(capture, "recording"));
         }
       });
@@ -72,6 +77,7 @@ export function useLoopCapture(
       }
       capture.take = await recorder.take;
       capture.recording = false;
+      capture.preview = undefined;
       await put(capture);
     } catch (error) {
       if (active.current !== capture) return;
@@ -93,5 +99,5 @@ export function useLoopCapture(
     if (active.current) void put(active.current);
   }, [put]);
 
-  return { status, active, start, cancel, stop, retry };
+  return { status, notice, active, start, cancel, stop, retry };
 }

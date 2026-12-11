@@ -108,8 +108,8 @@ test("one MIDI button records and overdubs a loop without relearning", async ({ 
   await expect(backing.getByRole("button", { name: "Pause", exact: true })).toBeVisible();
   await backing.getByRole("button", { name: "Stop", exact: true }).press("Enter");
   await frequency(page, 440);
-  const overdub = take.getByRole("button", { name: "Overdub", exact: true });
-  const undoLayer = take.getByRole("button", { name: "Undo overdub", exact: true });
+  const overdub = take.getByRole("button", { name: "Add layer", exact: true });
+  const undoLayer = take.getByRole("button", { name: "Undo last layer", exact: true });
   await expect(overdub).toBeEnabled();
   await send(page, [0xB1, 44, 110]);
   await expect(overdub).toBeEnabled();
@@ -203,13 +203,13 @@ test("a saved blank-card MIDI binding arms a full fixed-bar microphone take afte
     await expect(take.getByText("LENGTH 1.00s", { exact: true })).toBeVisible();
     await expect(take.getByText("Original 240 BPM", { exact: true })).toBeVisible();
     await frequency(fresh, 660);
-    await expect(take.getByRole("combobox", { name: "Overdub input" })).toHaveValue("mic");
+    await expect(take.getByRole("combobox", { name: "Record from" })).toHaveValue("mic");
     await take.getByText("MIDI Learn", { exact: true }).press("Enter");
     await expect(take.getByRole("button", { name: "Learn Overdub", exact: true })).toHaveText("Ch 3 · Note 44");
-    await expect(take.getByRole("button", { name: "Overdub", exact: true })).toBeEnabled();
+    await expect(take.getByRole("button", { name: "Add layer", exact: true })).toBeEnabled();
     await send(fresh, [0x82, 44, 0]);
     await send(fresh, [0x92, 44, 100]);
-    await expect(take.getByRole("button", { name: "Undo overdub", exact: true })).toBeVisible();
+    await expect(take.getByRole("button", { name: "Undo last layer", exact: true })).toBeVisible();
   } finally {
     await context.close();
   }
@@ -224,7 +224,7 @@ test("learned MIDI buttons play, overdub, and undo a loop alongside instrument n
   const loop = page.getByRole("article", { name: "tone.wav", exact: true });
   const button = (name: string) => loop.getByRole("button", { name, exact: true });
   await loop.getByRole("combobox", { name: "Mode" }).selectOption("loop");
-  await loop.getByRole("combobox", { name: "Overdub input" }).selectOption({ label: "Instrument · tone.wav" });
+  await loop.getByRole("combobox", { name: "Record from" }).selectOption({ label: "Instrument · tone.wav" });
   await loop.getByText("MIDI Learn", { exact: true }).click();
   await button("Enable MIDI").click();
   await expect(page.getByRole("combobox", { name: "MIDI input" })).toHaveValue("main");
@@ -239,7 +239,7 @@ test("learned MIDI buttons play, overdub, and undo a loop alongside instrument n
   await send(page, [0x90, 40, 100]);
   await expect(button("Learn Overdub")).toHaveText("Ch 1 · Note 40");
   await send(page, [0x80, 40, 0]);
-  await button("Learn Undo overdub").click();
+  await button("Learn Undo overdub").press("Enter");
   await send(page, [0xB1, 43, 127]);
   await expect(button("Learn Undo overdub")).toHaveText("Ch 2 · CC 43");
   await send(page, [0xB1, 43, 0]);
@@ -253,11 +253,11 @@ test("learned MIDI buttons play, overdub, and undo a loop alongside instrument n
   await expect(button("Pause")).toBeVisible();
   await send(page, [0xB1, 42, 0]);
   await send(page, [0x90, 40, 100]);
-  await expect(loop.getByText("Overdubbing…", { exact: true })).toBeVisible();
+  await expect(loop.getByText("Recording layer · one loop", { exact: true })).toBeVisible();
   await voices(page, 0);
   await send(page, [0x90, 67, 110]);
   await voices(page, 1);
-  await expect(button("Undo overdub")).toBeVisible({ timeout: 6500 });
+  await expect(button("Undo last layer")).toBeVisible({ timeout: 6500 });
   await send(page, [0x80, 67, 0]);
   await voices(page, 0);
 
@@ -275,7 +275,7 @@ test("learned MIDI buttons play, overdub, and undo a loop alongside instrument n
   const path = testInfo.outputPath("midi-loop.soundthing");
   await (await download).saveAs(path);
   await send(page, [0xB1, 43, 127]);
-  await expect(button("Undo overdub")).toHaveCount(0);
+  await expect(button("Undo last layer")).toHaveCount(0);
   await expect(button("Pause")).toBeVisible();
   await send(page, [0xB1, 42, 127]);
   await expect(button("Play")).toBeVisible();
@@ -289,10 +289,10 @@ test("learned MIDI buttons play, overdub, and undo a loop alongside instrument n
     await fresh.getByRole("button", { name: "Open project", exact: true }).click();
     await (await chooser).setFiles(path);
     const reopened = fresh.getByRole("article", { name: "tone.wav", exact: true });
-    await expect(reopened.getByRole("combobox", { name: "Overdub input" }).locator("option:checked"))
+    await expect(reopened.getByRole("combobox", { name: "Record from" }).locator("option:checked"))
       .toHaveText("Instrument · tone.wav");
-    await reopened.getByText("MIDI Learn", { exact: true }).click();
-    await reopened.getByRole("button", { name: "Enable MIDI", exact: true }).click();
+    await reopened.getByText("MIDI Learn", { exact: true }).press("Enter");
+    await reopened.getByRole("button", { name: "Enable MIDI", exact: true }).press("Enter");
     const learnedOverdub = reopened.getByRole("button", { name: "Learn Overdub", exact: true });
     await expect(learnedOverdub).toHaveText("Ch 1 · Note 40");
     await expect(learnedOverdub).toBeEnabled();
@@ -338,14 +338,82 @@ test("creates a shared-source instrument, plays it from computer keys, and keeps
   await expect(card.locator("details[open]")).toHaveCount(0);
   await card.getByRole("combobox", { name: "Hold" }).selectOption("loop");
   await page.keyboard.down("a");
+  await expect(card.locator('[data-note="60"]')).toHaveAttribute("data-held", "true");
+  await expect(card.locator(".waveform-activity")).toBeVisible();
+  await expect(card.getByLabel("Last note")).toHaveText("A · C4");
   await frequency(page, 440);
   await page.keyboard.up("a");
+  await expect(card.locator('[data-note="60"]')).not.toHaveAttribute("data-held", "true");
   await voices(page, 0);
+  await expect(card.locator(".waveform-activity")).toHaveCount(0);
   expect(await page.evaluate(() => window.__soundthingTest!.inspectEngine().sources.length)).toBe(1);
   const sample = page.locator(".sound-thing").filter({ has: page.getByRole("button", { name: "Create instrument" }) });
   await sample.getByRole("button", { name: "Play", exact: true }).click();
   await expect(sample.getByRole("button", { name: "Pause", exact: true })).toBeVisible();
+  await expect(sample.locator(".waveform-activity")).toBeVisible();
   await expect(page.getByText(/Audio starts only after/)).toHaveCount(0);
+});
+
+test("the on-card piano plays its own instrument and releases held notes", async ({ page }) => {
+  const cards = await addInstrument(page);
+  const first = cards.first();
+  await first.getByRole("button", { name: "Create another sound thing" }).click();
+  await page.getByRole("button", { name: /fit view/i }).click();
+  const second = cards.nth(1);
+  await second.getByRole("combobox", { name: "Root note" }).selectOption("48");
+  await second.getByRole("combobox", { name: "Hold" }).selectOption("loop");
+  await first.getByRole("button", { name: "Arm" }).click();
+
+  const key = second.getByRole("button", { name: "Play C4", exact: true });
+  await key.hover();
+  await page.mouse.down();
+  await expect(key).toHaveAttribute("data-held", "true");
+  await expect(second.getByLabel("Last note")).toHaveText("Piano · C4");
+  await expect(second.locator(".waveform-activity")).toBeVisible();
+  await expect(first.locator(".waveform-activity")).toHaveCount(0);
+  await frequency(page, 880);
+  await page.mouse.move(4, 4);
+  await page.mouse.up();
+  await expect(key).not.toHaveAttribute("data-held", "true");
+  await voices(page, 0);
+  await expect(second.locator(".waveform-activity")).toHaveCount(0);
+  await expect(first.getByRole("button", { name: "Arm" })).toHaveAttribute("aria-pressed", "true");
+
+  await key.focus();
+  await page.keyboard.down("Space");
+  await expect(key).toHaveAttribute("data-held", "true");
+  await frequency(page, 880);
+  await page.keyboard.up("Space");
+  await voices(page, 0);
+  await expect(key).not.toHaveAttribute("data-held", "true");
+});
+
+test("the instrument Pitch knob retunes a held note and MIDI bend applies on top", async ({ page }) => {
+  await installMidi(page);
+  const card = await addInstrument(page);
+  await card.getByRole("combobox", { name: "Root note" }).selectOption("62");
+  await expect(card.locator('[data-note="62"]')).toHaveAttribute("data-root", "true");
+  await card.getByRole("combobox", { name: "Hold" }).selectOption("loop");
+  await card.getByRole("slider", { name: "Fade In", exact: true }).press("ArrowRight");
+  await expect(card.locator(".waveform-fade.in")).toBeVisible();
+  await page.getByRole("button", { name: "Enable MIDI" }).click();
+  await expect(page.getByRole("combobox", { name: "MIDI input" })).toHaveValue("main");
+  await send(page, [0x90, 62, 127]);
+  await expect(card.getByLabel("Last note")).toHaveText("MIDI · D4");
+  await expect(card.locator(".waveform-activity")).toBeVisible();
+  await frequency(page, 440);
+  const pitch = card.getByRole("slider", { name: "Pitch", exact: true });
+  await pitch.press("ArrowRight");
+  await expect(pitch).toHaveValue("1");
+  await frequency(page, 440 * 2 ** (1 / 12));
+  await expect(card.locator('[data-note="62"]')).toHaveAttribute("data-held", "true");
+  await send(page, [0xe0, 127, 127]);
+  await frequency(page, 440 * 2 ** (3 / 12));
+  await expect(pitch).toHaveValue("1");
+  await send(page, [0xe0, 0, 64]);
+  await frequency(page, 440 * 2 ** (1 / 12));
+  await send(page, [0x80, 62, 0]);
+  await voices(page, 0);
 });
 
 test("MIDI follows the armed instrument first, then selection, and velocity-zero releases the note", async ({ page }) => {
@@ -419,6 +487,8 @@ test("restores instrument settings across reload and portable reopen", async ({ 
   await card.getByRole("combobox", { name: "Root note" }).selectOption("50");
   await card.getByRole("combobox", { name: "Polyphony" }).selectOption("3");
   await card.getByRole("combobox", { name: "Hold" }).selectOption("loop");
+  await card.getByRole("slider", { name: "Pitch", exact: true }).press("ArrowLeft");
+  await card.getByRole("slider", { name: "Fade Out", exact: true }).press("ArrowRight");
   await card.getByText("Envelope & velocity").click();
   await card.getByRole("slider", { name: "Decay" }).press("End");
   await card.getByRole("slider", { name: "Sustain" }).press("Home");
@@ -434,6 +504,8 @@ test("restores instrument settings across reload and portable reopen", async ({ 
   await (await picker).setFiles({ name: "instrument.soundthing", mimeType: "application/zip", buffer: await readFile(path) });
   await expect(page.getByText(/Opened instrument\.soundthing/)).toBeVisible();
   await expect(card.getByRole("combobox", { name: "Hold" })).toHaveValue("loop");
+  await expect(card.getByRole("slider", { name: "Pitch", exact: true })).toHaveValue("-1");
+  await expect(card.getByRole("slider", { name: "Fade Out", exact: true })).toHaveValue("0.005");
   await card.getByText("Envelope & velocity").click();
   await expect(card.getByRole("slider", { name: "Decay" })).toHaveValue("2000");
   await expect(card.getByRole("slider", { name: "Sustain" })).toHaveValue("0");

@@ -1,7 +1,8 @@
 import { prepareLoopBuffer, type LoopBuffer } from "./loopBuffer";
+import type { PlaybackSettings } from "./playback";
 import { beatOffset, type SampleTempo, type TempoClock } from "./tempo";
 
-type Region = { sampleStart: number; sampleEnd: number; volumeDb: number };
+type Region = Pick<PlaybackSettings, "sampleStart" | "sampleEnd" | "volumeDb" | "fadeIn" | "fadeOut">;
 
 export class SyncedLoop {
   readonly output: GainNode;
@@ -18,7 +19,7 @@ export class SyncedLoop {
   private readonly context: BaseAudioContext;
 
   constructor(context: BaseAudioContext, audio: AudioBuffer, region: Region, tempo: SampleTempo, clock: TempoClock,
-      earliest: number, repaired = prepareLoopBuffer(audio, region.sampleStart, region.sampleEnd) ?? null,
+      earliest: number, repaired = prepareLoopBuffer(audio, region.sampleStart, region.sampleEnd, { ...region, loop: true }) ?? null,
     scheduled?: { time: number; beat: number; position?: number; fadeIn?: number }) {
     this.context = context;
     this.audio = audio;

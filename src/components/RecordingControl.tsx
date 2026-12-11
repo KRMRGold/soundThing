@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { createRecordingStream, resumeAudioEngine } from "../audio/engine";
+import type { RecordingPreviewSource } from "../audio/recordingMonitor";
+import RecordingPreview from "./RecordingPreview";
 
 type Input = "master" | "mic" | "share";
 
@@ -12,6 +14,7 @@ export default function RecordingControl({ disabled, onRecorded, onError }: {
   const [includeMaster, setIncludeMaster] = useState(true);
   const [phase, setPhase] = useState<"idle" | "starting" | "recording" | "finishing">("idle");
   const [retry, setRetry] = useState<File | null>(null);
+  const [preview, setPreview] = useState<RecordingPreviewSource | null>(null);
   const active = useRef<MediaRecorder | null>(null);
   const cleanup = useRef<(() => void) | null>(null);
   const mounted = useRef(false);
@@ -70,13 +73,18 @@ export default function RecordingControl({ disabled, onRecorded, onError }: {
       recorder.onerror = () => {
         failed = true;
         release();
-        onError("Recording stopped because of a browser error.");
+        if (mounted.current) {
+          setPreview(null);
+          setPhase("finishing");
+          onError("Recording stopped because of a browser error.");
+        }
       };
       recorder.onstop = () => {
         release();
         active.current = null;
         cleanup.current = null;
         if (!mounted.current) return;
+        setPreview(null);
         if (failed || !chunks.length) { setPhase("idle"); return; }
         const type = recorder.mimeType || chunks[0].type;
         const extension = type.includes("mp4") ? "m4a" : type.includes("ogg") ? "ogg" : "webm";
@@ -87,6 +95,7 @@ export default function RecordingControl({ disabled, onRecorded, onError }: {
       }, { once: true }));
       recorder.start(250);
       active.current = recorder;
+      setPreview(feed.startPreview());
       setPhase("recording");
     } catch (error) {
       cleanup.current?.();
@@ -98,9 +107,12 @@ export default function RecordingControl({ disabled, onRecorded, onError }: {
     }
   }
 
-  if (phase === "recording") return <button type="button" className="toolbar-button recording-active" onClick={() => {
-    if (active.current?.state === "recording") { setPhase("finishing"); active.current.stop(); }
-  }}>■ Stop recording</button>;
+  if (phase === "recording") return <div className="toolbar-recording">
+    <button type="button" className="toolbar-button recording-active" onClick={() => {
+      if (active.current?.state === "recording") { setPhase("finishing"); active.current.stop(); }
+    }}>■ Stop recording</button>
+    {preview && <RecordingPreview source={preview} />}
+  </div>;
   if (phase !== "idle") return <button type="button" disabled className="toolbar-button">{phase === "starting" ? "Starting recording…" : "Adding recording…"}</button>;
   if (retry) return <button type="button" disabled={disabled} className="toolbar-button" onClick={() => void store(retry)}>Add recorded take</button>;
   return <details className="record-menu">

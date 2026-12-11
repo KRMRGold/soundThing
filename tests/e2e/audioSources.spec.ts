@@ -1,5 +1,6 @@
 import { expect, test, type Locator, type Page, type TestInfo } from "@playwright/test";
 import { makeToneWav } from "../fixtures/audio";
+import { expectRecordingSignal } from "../fixtures/recordingPreview";
 
 function sample(page: Page, name: string) {
   return page.locator(".sound-thing").filter({
@@ -20,6 +21,16 @@ async function fit(page: Page) {
   await page.getByRole("button", { name: /fit view/i }).click();
 }
 
+async function selectWaveformRange(page: Page, card: Locator, from: number, to: number) {
+  const wave = card.getByRole("group", { name: /sample playback region/i });
+  const bounds = (await wave.boundingBox())!;
+  const y = bounds.y + bounds.height / 2;
+  await page.mouse.move(bounds.x + bounds.width * from, y);
+  await page.mouse.down();
+  await page.mouse.move(bounds.x + bounds.width * to, y, { steps: 8 });
+  await page.mouse.up();
+}
+
 async function hear(page: Page, pitch?: number) {
   await expect.poll(() => page.evaluate((expected) => {
     const hooks = window.__soundthingTest!;
@@ -29,7 +40,7 @@ async function hear(page: Page, pitch?: number) {
 
 async function copyRegion(page: Page, source: Locator, target: Locator) {
   const transfer = await page.evaluateHandle(() => new DataTransfer());
-  await source.getByRole("button", { name: "Drag region" }).dispatchEvent("dragstart", { dataTransfer: transfer });
+  await source.getByRole("button", { name: "Drag audio" }).dispatchEvent("dragstart", { dataTransfer: transfer });
   await target.dispatchEvent("drop", { dataTransfer: transfer });
   await transfer.dispose();
 }
@@ -48,6 +59,69 @@ async function saveAndOpen(page: Page, testInfo: TestInfo) {
   await expect(other.getByText(/Opened audio-sources\.soundthing/)).toBeVisible();
   return other;
 }
+
+test("drags a faded waveform region directly to a blank card and a drum pad", async ({ page }) => {
+  await page.goto("/");
+  await importTone(page, "faded.wav", [440, 880]);
+  const original = page.getByRole("article", { name: "faded.wav", exact: true });
+  await original.getByRole("slider", { name: "Start", exact: true }).press("PageUp");
+  await original.getByRole("slider", { name: "End", exact: true }).press("PageDown");
+  await original.getByRole("slider", { name: "Fade In", exact: true }).press("PageUp");
+  await original.getByRole("slider", { name: "Fade Out", exact: true }).press("ArrowRight");
+  const start = await original.getByRole("slider", { name: "Start", exact: true }).inputValue();
+  const end = await original.getByRole("slider", { name: "End", exact: true }).inputValue();
+  const fadeIn = await original.getByRole("slider", { name: "Fade In", exact: true }).inputValue();
+  const grip = original.locator(".waveform-region-grip");
+  await original.getByRole("button", { name: "Create drum rack", exact: true }).press("Enter");
+  await page.getByRole("button", { name: "New card", exact: true }).click();
+  await fit(page);
+
+  const rack = page.getByRole("article", { name: "Drum rack faded.wav" });
+  await rack.getByRole("combobox", { name: "Banks", exact: true }).selectOption("2");
+  const secondBank = rack.getByRole("button", { name: "Pads 17–32", exact: true });
+  await secondBank.click();
+  await expect(secondBank).toHaveAttribute("aria-pressed", "true");
+  await expect(rack.getByRole("group", { name: "Drum pads", exact: true }).locator('button[data-empty="true"]')).toHaveCount(16);
+  await grip.dragTo(rack.getByRole("button", { name: /^Pad 17,/ }));
+  await expect(rack.getByRole("button", { name: /^Pad 17,/ })).toContainText("faded.wav");
+  await rack.getByText("Pad 17 sound", { exact: true }).press("Enter");
+  await expect(rack.getByRole("slider", { name: "Fade In", exact: true })).toHaveValue(fadeIn);
+
+  await fit(page);
+  const padRegion = rack.getByRole("group", { name: "Pad sample region" });
+  await padRegion.locator(".waveform-region-grip").dragTo(page.getByRole("article", { name: "Blank sound" }));
+  const copies = page.getByRole("article", { name: "faded.wav", exact: true });
+  await expect(copies).toHaveCount(2);
+  const copy = copies.last();
+  await expect(copy.getByRole("slider", { name: "Start", exact: true })).toHaveValue(start);
+  await expect(copy.getByRole("slider", { name: "End", exact: true })).toHaveValue(end);
+  await expect(copy.getByRole("slider", { name: "Fade In", exact: true })).toHaveValue(fadeIn);
+  await expect(copy.getByRole("slider", { name: "Fade Out", exact: true })).toHaveValue("0.005");
+  expect(await page.evaluate(() => window.__soundthingTest!.inspectEngine().sources.length)).toBe(1);
+});
+
+test("keeps the dragged fade audible when appending a clip to another sample", async ({ page }) => {
+  await page.goto("/");
+  const source = await importTone(page, "faded-clip.wav", [880]);
+  await source.getByRole("slider", { name: "Fade In", exact: true }).press("PageUp");
+  const base = await importTone(page, "base.wav", [440]);
+  const transfer = await page.evaluateHandle(() => new DataTransfer());
+  await source.locator(".waveform-region-grip").dispatchEvent("dragstart", { dataTransfer: transfer });
+  await base.dispatchEvent("drop", { dataTransfer: transfer });
+  await transfer.dispose();
+  await expect(page.getByRole("article", { name: "Combined regions.wav" })).toBeVisible();
+  const { early, later } = await page.evaluate(async () => {
+    const { getDecodedAudio } = await import("/src/audio/engine.ts");
+    const audio = getDecodedAudio(window.__soundthingTest!.inspectEngine().sources.at(-1)!)!;
+    const pcm = audio.getChannelData(0);
+    function peak(from: number, to: number) {
+      return pcm.subarray(from * audio.sampleRate, to * audio.sampleRate).reduce((max, value) => Math.max(max, Math.abs(value)), 0);
+    }
+    return { early: peak(2.006, 2.03), later: peak(2.4, 2.6) };
+  });
+  expect(early).toBeLessThan(0.03);
+  expect(later).toBeGreaterThan(0.15);
+});
 
 test("drag slice boundaries and play dropped audio in the last pad bank after portable reopen", async ({ page }, testInfo) => {
   await page.goto("/");
@@ -70,16 +144,17 @@ test("drag slice boundaries and play dropped audio in the last pad bank after po
   await page.mouse.up();
   await expect.poll(async () => Number(await rack.getByRole("spinbutton", { name: "Pad start" }).inputValue())).toBeCloseTo(1.4, 1);
 
-  await rack.getByRole("combobox", { name: "Pad count" }).selectOption("92");
+  await rack.getByRole("combobox", { name: "Banks", exact: true }).selectOption("6");
   const banks = rack.getByRole("group", { name: "Pad banks", exact: true });
   await expect(banks.getByRole("button")).toHaveCount(6);
-  const bank = banks.getByRole("button", { name: "Pads 81–92" });
+  const bank = banks.getByRole("button", { name: "Pads 81–96" });
   await bank.click();
   await expect(bank).toHaveAttribute("aria-pressed", "true");
   await bank.press("ArrowLeft");
   await expect(banks.getByRole("button", { name: "Pads 65–80" })).toBeFocused();
   await bank.click();
-  const pad = rack.getByRole("button", { name: /^Pad 92,/ });
+  await expect(rack.getByRole("group", { name: "Drum pads", exact: true }).getByRole("button")).toHaveCount(16);
+  const pad = rack.getByRole("button", { name: "Pad 96, MIDI 35, key 4", exact: true });
   const wav = makeToneWav({ segments: [{ freq: 660, seconds: 2 }] });
   const transfer = await page.evaluateHandle((bytes) => {
     const data = new DataTransfer();
@@ -96,9 +171,9 @@ test("drag slice boundaries and play dropped audio in the last pad bank after po
   const other = await saveAndOpen(page, testInfo);
   try {
     const reopened = other.getByRole("article", { name: "Drum rack rack-source.wav" });
-    await expect(reopened.getByRole("combobox", { name: "Pad count" })).toHaveValue("92");
-    await reopened.getByRole("button", { name: "Pads 81–92" }).click();
-    await reopened.getByRole("button", { name: /^Pad 92,/ }).click();
+    await expect(reopened.getByRole("combobox", { name: "Banks", exact: true })).toHaveValue("6");
+    await reopened.getByRole("button", { name: "Pads 81–96" }).click();
+    await reopened.getByRole("button", { name: /^Pad 96,/ }).press("4");
     await hear(other, 660);
   } finally {
     await other.context().close();
@@ -141,32 +216,63 @@ test("draw audio on a blank card and combine selected regions on a single card",
   await expect(sample(page, "two-tones.wav")).toHaveCount(2);
   await copyRegion(page, drawn, sample(page, "two-tones.wav").last());
   await fit(page);
-  const destination = page.locator(".sound-thing").filter({ hasText: "2 regions" });
-  await destination.getByText("Insert silence", { exact: true }).click();
+  const destination = page.locator(".sound-thing").filter({ hasText: "2 clips" });
+  await destination.getByText("Silence", { exact: true }).press("Enter");
+  await destination.getByText("Add a gap", { exact: true }).press("Enter");
   await destination.getByRole("combobox", { name: "Position" }).selectOption("0");
   await destination.getByRole("spinbutton", { name: "Gap (ms)" }).fill("125");
   await destination.getByRole("button", { name: "Insert gap", exact: true }).click();
-  const combined = page.locator(".sound-thing").filter({ hasText: "3 regions" });
-  await combined.getByText("3 regions", { exact: true }).click();
+  const combined = page.locator(".sound-thing").filter({ hasText: "3 clips" });
+  await combined.getByText("3 clips", { exact: true }).press("Enter");
   await expect(combined.getByText("Silence · 125 ms", { exact: true })).toBeVisible();
-  await expect(combined.getByRole("button", { name: "Move region 2 earlier" })).toBeEnabled();
+  await expect(combined.getByRole("button", { name: "Move clip 2 earlier" })).toBeEnabled();
   await combined.getByRole("button", { name: "Play", exact: true }).click();
   await hear(page, 880);
 
   const other = await saveAndOpen(page, testInfo);
   try {
-    const restored = other.locator(".sound-thing").filter({ hasText: "3 regions" });
+    const restored = other.locator(".sound-thing").filter({ hasText: "3 clips" });
     await restored.getByRole("button", { name: "Play", exact: true }).click();
     await hear(other, 880);
-    await restored.getByText("3 regions", { exact: true }).click();
+    await restored.getByText("3 clips", { exact: true }).click();
     await expect(restored.getByText("Silence · 125 ms", { exact: true })).toBeVisible();
-    await restored.getByRole("button", { name: "Remove region 2" }).click();
+    await restored.getByRole("button", { name: "Remove clip 2" }).click();
     await expect(restored).toHaveCount(0);
-    await expect(other.getByText("2 regions", { exact: true })).toBeVisible();
+    await expect(other.getByText("2 clips", { exact: true })).toBeVisible();
     await expect(other.getByText("Silence · 125 ms", { exact: true })).toHaveCount(0);
   } finally {
     await other.context().close();
   }
+});
+
+test("silences the selected range in place and restores it on undo", async ({ page }) => {
+  await page.goto("/");
+  const card = await importTone(page, "selection.wav", [440, 880]);
+  const wave = card.getByRole("group", { name: /sample playback region/i });
+  const area = (await wave.boundingBox())!;
+  const y = area.y + area.height / 2;
+  await page.mouse.move(area.x + area.width * 0.25, y);
+  await page.mouse.down();
+  await page.mouse.move(area.x + area.width * 0.75, y, { steps: 8 });
+  await page.mouse.up();
+  await card.getByText("Silence", { exact: true }).press("Enter");
+  await card.getByRole("button", { name: "Silence selection", exact: true }).press("Enter");
+  await expect.poll(() => page.evaluate(() => window.__soundthingTest!.inspectEngine().sources.length)).toBe(2);
+  const result = await page.evaluate(async () => {
+    const { getDecodedAudio } = await import("/src/audio/engine.ts");
+    const audio = getDecodedAudio(window.__soundthingTest!.inspectEngine().sources.at(-1)!)!;
+    const pcm = audio.getChannelData(0);
+    const samples = (from: number, to: number) => pcm.subarray(from * audio.sampleRate, to * audio.sampleRate);
+    return {
+      duration: audio.duration, quiet: samples(1.05, 2.95).every((value) => value === 0),
+      before: samples(0.3, 0.9).some((value) => value > 0.1),
+      after: samples(3.1, 3.8).some((value) => value > 0.1),
+    };
+  });
+  expect(result).toEqual({ duration: 4, quiet: true, before: true, after: true });
+  await page.getByRole("button", { name: "Undo", exact: true }).press("Enter");
+  await card.getByRole("button", { name: "Play", exact: true }).press("Enter");
+  await hear(page, 440);
 });
 
 test("inserts silence inside a sample and applies gaps to instruments and pads", async ({ page }, testInfo) => {
@@ -175,7 +281,8 @@ test("inserts silence inside a sample and applies gaps to instruments and pads",
   const original = await importTone(page, "tone.wav", [440, 880]);
 
   async function insertGap(card: Locator, at: string, gap: string) {
-    await card.getByText("Insert silence", { exact: true }).click();
+    await card.getByText("Silence", { exact: true }).press("Enter");
+    await card.getByText("Add a gap", { exact: true }).press("Enter");
     await fit(page);
     const position = card.getByRole("combobox", { name: "Position" });
     if (await position.count()) await position.selectOption("-1");
@@ -185,7 +292,7 @@ test("inserts silence inside a sample and applies gaps to instruments and pads",
   }
 
   await insertGap(original, "2", "250");
-  await expect(original.getByText("3 regions", { exact: true })).toBeVisible();
+  await expect(original.getByText("3 clips", { exact: true })).toBeVisible();
   await expect(page.locator(".sound-thing")).toHaveCount(1);
   const rendered = await page.evaluate(async () => {
     const { getDecodedAudio } = await import("/src/audio/engine.ts");
@@ -241,6 +348,91 @@ test("inserts silence inside a sample and applies gaps to instruments and pads",
   }
 });
 
+test("inserts a gap after the selection and keeps both sides, with cropping as a separate edit", async ({ page }) => {
+  await page.goto("/");
+  const card = await importTone(page, "selection-gap.wav", [440, 880]);
+  await selectWaveformRange(page, card, 0.25, 0.75);
+  const start = card.getByRole("slider", { name: "Start", exact: true });
+  const end = card.getByRole("slider", { name: "End", exact: true });
+  const previousStart = Number(await start.inputValue());
+  const previousEnd = Number(await end.inputValue());
+  expect(previousStart).toBeCloseTo(1, 1);
+  expect(previousEnd).toBeCloseTo(3, 1);
+  await card.getByText("Silence", { exact: true }).press("Enter");
+  await card.getByText("Add a gap", { exact: true }).press("Enter");
+  await expect(card.getByRole("combobox", { name: "Position" })).toHaveValue("after");
+  await card.getByRole("spinbutton", { name: "Gap (ms)" }).fill("250");
+  await card.getByRole("button", { name: "Insert gap", exact: true }).press("Enter");
+  await expect(start).toHaveValue("0");
+  await expect(end).toHaveValue("4.25");
+  const audio = await page.evaluate(async (cut) => {
+    const { getDecodedAudio } = await import("/src/audio/engine.ts");
+    const source = getDecodedAudio(window.__soundthingTest!.inspectEngine().sources.at(-1)!)!;
+    const pcm = source.getChannelData(0);
+    const range = (from: number, to: number) => pcm.subarray(Math.round(from * source.sampleRate), Math.round(to * source.sampleRate));
+    return {
+      before: range(0.2, 0.5).some((sample) => Math.abs(sample) > 0.1),
+      silent: range(cut + 0.01, cut + 0.24).every((sample) => sample === 0),
+      after: range(3.7, 4.15).some((sample) => Math.abs(sample) > 0.1),
+    };
+  }, previousEnd);
+  expect(audio).toEqual({ before: true, silent: true, after: true });
+
+  await page.getByRole("button", { name: "Undo", exact: true }).press("Enter");
+  expect(Number(await start.inputValue())).toBeCloseTo(previousStart, 2);
+  await card.getByRole("button", { name: "Keep selection", exact: true }).press("Enter");
+  await expect(start).toHaveValue("0");
+  await expect.poll(async () => Number(await end.inputValue())).toBeCloseTo(previousEnd - previousStart, 2);
+  await expect(card.getByRole("button", { name: "Keep selection", exact: true })).toBeDisabled();
+});
+
+test("reverses sample audio with its trim and preserves a reversed instrument across save and reopen", async ({ page }, testInfo) => {
+  test.setTimeout(60_000);
+  await page.goto("/");
+  const source = await importTone(page, "direction.wav", [440, 880]);
+  await selectWaveformRange(page, source, 0.125, 0.75);
+  const start = source.getByRole("slider", { name: "Start", exact: true });
+  const end = source.getByRole("slider", { name: "End", exact: true });
+  const before = [Number(await start.inputValue()), Number(await end.inputValue())];
+  await source.getByRole("button", { name: "Reverse", exact: true }).press("Enter");
+  await expect.poll(async () => Number(await start.inputValue())).toBeCloseTo(4 - before[1], 2);
+  await expect.poll(async () => Number(await end.inputValue())).toBeCloseTo(4 - before[0], 2);
+  await source.getByRole("button", { name: "Play", exact: true }).press("Enter");
+  await hear(page, 880);
+  await source.getByRole("button", { name: "Stop", exact: true }).press("Enter");
+  await page.getByRole("button", { name: "Undo", exact: true }).press("Enter");
+  await expect.poll(async () => Number(await start.inputValue())).toBeCloseTo(before[0], 2);
+
+  await source.getByRole("button", { name: "Create instrument", exact: true }).press("Enter");
+  await fit(page);
+  const instrument = page.getByRole("article", { name: "Instrument direction.wav" });
+  const instrumentEnd = instrument.getByRole("slider", { name: "End", exact: true });
+  await instrument.getByText("Silence", { exact: true }).press("Enter");
+  await instrument.getByText("Add a gap", { exact: true }).press("Enter");
+  await expect(instrument.getByRole("combobox", { name: "Position" })).toHaveValue("after");
+  await instrument.getByRole("button", { name: "Insert gap", exact: true }).press("Enter");
+  await expect(instrumentEnd).toHaveValue("4.05");
+  await expect(instrument.getByRole("slider", { name: "Start", exact: true })).toHaveValue("0");
+  await expect.poll(() => page.evaluate(() => window.__soundthingTest!.inspectEngine().sources.length)).toBe(3);
+
+  await instrument.getByRole("button", { name: "Reverse", exact: true }).press("Enter");
+  await expect.poll(() => page.evaluate(() => window.__soundthingTest!.inspectEngine().sources.length)).toBe(4);
+  await expect(page.getByRole("button", { name: "Open project", exact: true })).toBeEnabled();
+  await instrument.getByRole("button", { name: "Arm", exact: true }).press("Enter");
+  await page.keyboard.press("a");
+  await hear(page, 880);
+  const reopened = await saveAndOpen(page, testInfo);
+  try {
+    const restored = reopened.getByRole("article", { name: "Instrument direction.wav" });
+    await fit(reopened);
+    await restored.getByRole("button", { name: "Arm", exact: true }).press("Enter");
+    await reopened.keyboard.press("a");
+    await hear(reopened, 880);
+  } finally {
+    await reopened.context().close();
+  }
+});
+
 
 test("record audio already playing and play the take back", async ({ page }) => {
   await page.goto("/");
@@ -251,10 +443,11 @@ test("record audio already playing and play the take back", async ({ page }) => 
   await page.getByRole("button", { name: "Start recording" }).click();
   const stop = page.getByRole("button", { name: /stop recording/i });
   await expect(stop).toBeVisible();
-  await page.waitForTimeout(750);
+  await expectRecordingSignal(page, 0.4);
   await stop.click();
   const take = page.locator(".sound-thing").filter({ hasText: /Recording\.(webm|ogg|m4a)/ });
   await expect(take).toBeVisible();
+  await expect(page.getByRole("group", { name: "Recording preview", exact: true })).toHaveCount(0);
   await fit(page);
   await expect(source.getByRole("button", { name: "Stop", exact: true })).toBeDisabled({ timeout: 8000 });
   await take.getByRole("button", { name: "Play", exact: true }).click();

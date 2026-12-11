@@ -1,5 +1,6 @@
 import { Handle, Position, useReactFlow } from "@xyflow/react";
 import { filterTypes, maxCutoff, maxResonance, minCutoff, type FilterSettings } from "../audio/routing";
+import CardKnob from "./CardKnob";
 
 const labels = { lowpass: "Low-pass", highpass: "High-pass", bandpass: "Band-pass" };
 
@@ -28,18 +29,11 @@ export default function FilterCard({ id, name, settings, onChange }: {
         {filterTypes.map((type) => <option key={type} value={type}>{labels[type]}</option>)}
       </select>
     </label>
-    <div className="filter-setting nodrag nopan nowheel">
-      <label htmlFor={`cutoff-${id}`}>Cutoff</label>
-      <input id={`cutoff-${id}`} type="range" min="0" max="3" step="0.001"
-        aria-valuetext={frequency} value={Math.log10(settings.cutoff / minCutoff)} onChange={(event) =>
-          onChange({ cutoff: Math.min(maxCutoff, Math.round(minCutoff * 10 ** event.target.valueAsNumber)) })} />
-      <output aria-hidden="true">{frequency}</output>
-    </div>
-    <div className="filter-setting nodrag nopan nowheel">
-      <label htmlFor={`resonance-${id}`}>Resonance</label>
-      <input id={`resonance-${id}`} type="range" min="0.1" max={maxResonance} step="0.1"
-        value={settings.resonance} onChange={(event) => onChange({ resonance: event.target.valueAsNumber })} />
-      <output aria-hidden="true">{settings.resonance.toFixed(1)}</output>
+    <div className="filter-knobs">
+      <CardKnob label="Cutoff" min={0} max={3} step={0.001} value={Math.log10(settings.cutoff / minCutoff)}
+        display={frequency} onChange={(value) => onChange({ cutoff: Math.min(maxCutoff, Math.round(minCutoff * 10 ** value)) })} />
+      <CardKnob label="Resonance" min={0.1} max={maxResonance} step={0.1}
+        value={settings.resonance} display={settings.resonance.toFixed(1)} onChange={(resonance) => onChange({ resonance })} />
     </div>
   </article>;
 }

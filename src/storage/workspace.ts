@@ -7,6 +7,7 @@ import { validateRouting, type RoutingGraph } from "../audio/routing";
 import { isOverdubSource, isOverdubVersion, maxOverdubs, type OverdubSource, type OverdubVersion } from "../audio/overdub";
 import { isLoopMidiBindings, loopMidiActions, recordMidiActions, type LoopMidiBindings } from "../audio/loopMidi";
 import { isBlankLoopSettings, type BlankLoopSettings } from "../audio/loopRecordingSettings";
+import { normalizeSampleFades, type SampleFades } from "../audio/playback";
 
 const DATABASE_NAME = "soundthing-workspace";
 const DATABASE_VERSION = 1;
@@ -24,7 +25,7 @@ export type AudioSourceRecord = {
   contentHash?: string;
 };
 
-export type StoredSoundThing = {
+export type StoredSoundThing = SampleFades & {
   id: string;
   sourceId: string;
   sourceName: string;
@@ -65,7 +66,7 @@ export function normalizeStoredSoundThing(value: StoredSoundThing): StoredSoundT
   const sampleEnd = Math.min(Math.max(Number.isFinite(value.sampleEnd) ? value.sampleEnd : duration, sampleStart + minimumRegion), duration);
   const loopStart = Math.min(Math.max(Number.isFinite(value.loopStart) ? value.loopStart : sampleStart, sampleStart), sampleEnd - minimumRegion);
   const loopEnd = Math.min(Math.max(Number.isFinite(value.loopEnd) ? value.loopEnd : sampleEnd, loopStart + minimumRegion), sampleEnd);
-  const { rack, parts, overdubs, overdubSource, midiBindings, loopRecording, ...fields } = value;
+  const { rack, parts, overdubs, overdubSource, midiBindings, loopRecording, fadeIn, fadeOut, ...fields } = value;
   const sample = value.mode === undefined || value.mode === "sample";
   const blank = value.mode === "empty";
   const midiActions = blank ? recordMidiActions : loopMidiActions;
@@ -77,6 +78,7 @@ export function normalizeStoredSoundThing(value: StoredSoundThing): StoredSoundT
     sampleEnd,
     loopStart,
     loopEnd,
+    ...((sample || value.mode === "instrument") && normalizeSampleFades({ fadeIn, fadeOut })),
     instrument: value.mode === "instrument" ? normalizeInstrumentSettings(value.instrument) : undefined,
     tempo: value.mode === "instrument" || value.mode === "drumRack" ? undefined : normalizeSampleTempo(value.tempo),
     ...(value.mode === "drumRack" && { rack: normalizeDrumRack(rack, sampleStart, sampleEnd) }),

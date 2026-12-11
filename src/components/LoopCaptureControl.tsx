@@ -1,29 +1,31 @@
-import { useContext } from "react";
+import { useContext, useId } from "react";
 import { loopCaptureContext } from "./loopCaptureContext";
 import type { CaptureStatus } from "./useLoopCapture";
 import { isOverdubSource, type OverdubSource } from "../audio/overdub";
 import { defaultBlankLoop, isBlankLoopSettings, loopBarCounts, type BlankLoopSettings } from "../audio/loopRecordingSettings";
 import type { LoopMidiBindings } from "../audio/loopMidi";
 import LoopMidiControl, { loopMidiContext } from "./LoopMidiControl";
+import RecordingPreview from "./RecordingPreview";
 
 function ActiveLoopCapture({ capture }: { capture: CaptureStatus }) {
   const { cancel, stop, retry } = useContext(loopCaptureContext);
   const labels = capture.overdub
     ? {
-        preparing: "Preparing input…", waiting: "Waiting for the loop…", recording: "Overdubbing…",
-        finishing: "Saving overdub…", retry: "Overdub ready",
+        preparing: "Preparing input…", waiting: "Armed · starts on the next loop", recording: "Recording layer · one loop",
+        finishing: "Adding layer…", retry: "Layer ready to save",
       }
     : {
         preparing: "Preparing input…", waiting: "Waiting for the bar…", recording: "Recording loop…",
         finishing: "Saving loop…", retry: "Loop ready",
       };
-  return <div className="loop-capture-row">
+  return <div className="loop-capture-row" data-phase={capture.phase}>
       <span role="status">{labels[capture.phase]}</span>
       {capture.phase === "recording" && !capture.fixed &&
         <button type="button" className="card-action loop-record-active" onClick={stop}>Stop and loop</button>}
       {capture.phase === "retry" && <button type="button" className="card-action" onClick={retry}>Keep take</button>}
       {capture.phase !== "finishing" &&
         <button type="button" className="card-action" onClick={cancel}>Cancel take</button>}
+      {capture.preview && <RecordingPreview source={capture.preview} />}
   </div>;
 }
 
@@ -66,23 +68,25 @@ export default function LoopCaptureControl({ id, settings = defaultBlankLoop, bi
   </details>;
 }
 
-export function OverdubControl({ id, loop, playing, canUndo, source = "otherCards", onSourceChange, onRecord, onUndo }: {
-  id: string; loop: boolean; playing: boolean; canUndo: boolean; source?: OverdubSource;
+export function OverdubControl({ id, loop, playing, layerCount, source = "otherCards", onSourceChange, onRecord, onUndo }: {
+  id: string; loop: boolean; playing: boolean; layerCount: number; source?: OverdubSource;
   onSourceChange: (source: OverdubSource) => void; onRecord: () => void; onUndo: () => void;
 }) {
-  const { status, inputs } = useContext(loopCaptureContext);
-  if (!loop && !canUndo && status?.cardId !== id) return null;
+  const { status, inputs, notice } = useContext(loopCaptureContext);
+  const hintId = useId();
+  if (!loop && layerCount === 0 && status?.cardId !== id) return null;
   const choices = inputs.filter((input) => input.id !== id);
   const selected = choices.find((input) => source === `card:${input.id}`);
   const inputMissing = source.startsWith("card:") && !selected;
 
-  return <div className="loop-overdub nodrag nopan nowheel">
-    {status?.cardId === id ? <ActiveLoopCapture capture={status} /> : <div className="loop-capture-row">
+  const capture = status?.cardId === id ? status : null;
+  const hint = inputMissing ? "Choose a recording source." : status ? "A take is in progress."
+    : !playing ? "Play the loop to add a layer." : notice?.cardId === id ? notice.text : "Starts on the next loop and records one pass.";
+  return <div className="loop-overdub nodrag nopan nowheel" role="group" aria-label="Overdub layers">
+    <div className="loop-capture-row">
       {loop && <>
-        <button type="button" className="card-action" disabled={!playing || status !== null || inputMissing}
-          title={inputMissing ? "Choose an overdub input" : playing ? "Record one pass at the next loop start" : "Play the loop to overdub"}
-          onClick={onRecord}>Overdub</button>
-        <select aria-label="Overdub input" disabled={status !== null} value={source} onChange={(event) => {
+        <label className="overdub-source">Record from
+        <select aria-label="Record from" disabled={status !== null} value={source} onChange={(event) => {
           if (isOverdubSource(event.target.value)) onSourceChange(event.target.value);
         }}>
           {inputMissing && <option value={source} disabled>Input removed</option>}
@@ -92,10 +96,16 @@ export function OverdubControl({ id, loop, playing, canUndo, source = "otherCard
             {choices.map((input) => <option key={input.id} value={`card:${input.id}`}>{input.label}</option>)}
           </optgroup>}
         </select>
+        </label>
+        {!capture && <button type="button" className="card-action" disabled={!playing || status !== null || inputMissing}
+          aria-describedby={hintId} onClick={onRecord}>Add layer</button>}
       </>}
-      {canUndo && <button type="button" className="card-action" disabled={status !== null} onClick={onUndo}>
-        Undo overdub
-      </button>}
-    </div>}
+      {!capture && loop && <small id={hintId} className="overdub-hint" role={notice?.cardId === id ? "status" : undefined}>{hint}</small>}
+      {!capture && layerCount > 0 && <div className="overdub-history">
+        <span role="status">{layerCount} {layerCount === 1 ? "layer" : "layers"}</span>
+        <button type="button" className="card-action" disabled={status !== null} onClick={onUndo}>Undo last layer</button>
+      </div>}
+    </div>
+    {capture && <ActiveLoopCapture capture={capture} />}
   </div>;
 }

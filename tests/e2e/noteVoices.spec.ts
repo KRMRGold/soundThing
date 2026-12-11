@@ -4,7 +4,7 @@ import { makeToneWav } from "../fixtures/audio";
 const sampleRate = 24_000;
 const tones = makeToneWav({ segments: [440, 880, 1320].map((freq) => ({ freq, seconds: 1 })) });
 
-async function renderNotes(page: Page, scenario: "pitch" | "hold" | "polyphony" | "early-release" | "future-steal" | "adsr", note = 60) {
+async function renderNotes(page: Page, scenario: "pitch" | "hold" | "polyphony" | "early-release" | "future-steal" | "adsr" | "fades", note = 60) {
   return page.evaluate(async ({ bytes, sampleRate, scenario, note }) => {
     const { createNoteVoiceBank, disposeAudioEngine, hasAudioInUse, registerAudioSource } = await import("/src/audio/engine.ts");
     const wav = new Blob([Uint8Array.from(atob(bytes), (character) => character.charCodeAt(0))], { type: "audio/wav" });
@@ -17,12 +17,14 @@ async function renderNotes(page: Page, scenario: "pitch" | "hold" | "polyphony" 
         bank = createNoteVoiceBank("voice-source", {
           rootNote: 60, sampleStart: scenario === "hold" ? 1.8 : 1.1,
           sampleEnd: scenario === "hold" ? 2 : scenario === "pitch" ? 1.4 : 1.3,
-          loop: scenario !== "pitch", polyphony: scenario === "future-steal" ? 1 : 16, release: 0.04,
+          loop: scenario !== "pitch" && scenario !== "fades", polyphony: scenario === "future-steal" ? 1 : 16, release: 0.04,
           attack: scenario === "early-release" ? 0.1 : 0.005,
           ...(scenario === "adsr" && { attack: 0.05, decay: 0.15, sustain: 0.25 }),
+          ...(scenario === "fades" && { attack: 0, fadeIn: 0.06, fadeOut: 0.06 }),
         });
         switch (scenario) {
           case "pitch":
+          case "fades":
             bank.noteOn(note, 0.75, 0.05);
             break;
           case "hold": {
@@ -95,6 +97,13 @@ test.beforeEach(async ({ page }) => {
   await page.goto("/");
   await expect(page.getByRole("button", { name: "Open project", exact: true })).toBeEnabled();
   await page.waitForFunction(() => Boolean(window.__soundthingTest));
+});
+
+test("note voices apply the sample fades at both edges of a one-shot", async ({ page }) => {
+  const { samples } = await renderNotes(page, "fades");
+  expect(amplitude(samples, 880, 0.054, 0.063)).toBeLessThan(0.045);
+  expect(amplitude(samples, 880, 0.13, 0.17)).toBeGreaterThan(0.15);
+  expect(amplitude(samples, 880, 0.235, 0.245)).toBeLessThan(0.045);
 });
 
 for (const note of [48, 67, 72]) {

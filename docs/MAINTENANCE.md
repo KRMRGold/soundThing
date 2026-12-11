@@ -1,9 +1,9 @@
 ---
 name: Soundthing Maintenance
 type: maintenance
-version: 0.2.21
+version: 0.2.29
 status: current
-project_version: 0.21.0
+project_version: 0.29.0
 design_document: ../Design-v0.1.0.md
 build_specification: ../build-spec.md
 workflow: https://github.com/KRMRGold/Meta-Modules/blob/main/workflows/Development-State-Machine-Workflow.md
@@ -27,11 +27,11 @@ The code and user-confirmed decisions establish what currently exists and what t
 | Repository branch | `main` |
 | Development base commit | `d08490f` |
 | Maintenance audit commit | `d09837d8c8077cb12c1ce4a6a7bf6956f546553b` |
-| App/package candidate | `0.21.0` |
+| App/package candidate | `0.29.0` |
 | Last accepted baseline | `0.3.0` |
 | Sampler candidate | `0.5.2` — automated M2 checks passed locally. Listening, normal use and exact hosted CI remain open. |
 | Canvas candidate | `0.6.1` — automated checks passed locally. Physical-mouse feel and exact hosted CI remain open. |
-| Project archive format | `soundthing-project` version `1` for samplers, `2` for instruments, `3` for tempo data, `4` for basic racks, `5` for blank cards, region lists or expanded rack data, `6` for filter cards and routing, `7` for overdub history, `8` for loop MIDI mappings and saved overdub inputs, `9` for blank-card recording settings and MIDI Record |
+| Project archive format | `soundthing-project` version `1` for samplers, `2` for instruments, `3` for tempo data, `4` for basic racks, `5` for blank cards, region lists or expanded rack data, `6` for filter cards and routing, `7` for overdub history, `8` for loop MIDI mappings and saved overdub inputs, `9` for blank-card recording settings and MIDI Record, `10` for sample fades, `11` for instrument fades, Gate, per-pad sound settings, or a moved first slice, `12` for instrument pitch, rack defaults and six full banks |
 | Current automated checks | TypeScript, Vitest, Vite production build and Playwright |
 | Behavioral test evidence | See [the latest test record](TEST_RECORD.md) |
 | CI for 0.5.1 | PASS — [Build run 47268944211](https://github.com/KRMRGold/soundThing/actions/runs/47268944211), exact commit `d08490f` |
@@ -52,7 +52,8 @@ The inspected default-branch tree contains these project files:
 | `src/App.tsx` | Main UI, React Flow canvas, sound-thing node component, React node state, import/export orchestration, playback callbacks and conversion between UI nodes and persisted sound things |
 | `src/editHistory.ts` | Bounded history for the open project, with grouped drag edits and redo invalidation after a new edit |
 | `src/cardLayout.ts` | Edge snapping, non-overlapping placement, and preserving offsets during group drags |
-| `src/components/SamplerWaveform.tsx` | Waveform zoom, pan, height, region selection, handles and playhead |
+| `src/components/SamplerWaveform.tsx` | Waveform zoom, pan, height, region selection, handles, playback highlights and playhead |
+| `src/audio/loopBuffer.ts` | Prepares a private playback buffer for sample fades or sharp loop seams |
 | `src/audio/waveform.ts` | Draws signed PCM ranges or individual samples from existing decoded audio, with cached extrema for wide views |
 | `src/audio/routing.ts`, `src/audio/cardMixer.ts` | Routing validation and Web Audio card outputs, including filters and bypass |
 | `src/audio/masterMeter.ts`, `src/components/MasterMeter.tsx` | Stereo master sample peaks and latched clip indicator |
@@ -66,6 +67,7 @@ The inspected default-branch tree contains these project files:
 | `src/audio/tempo.ts`, `src/audio/syncedLoop.ts` | Shared phase and quantized launch math, plus native repitched loops and rate automation |
 | `src/components/TempoControls.tsx` | Master and original tempo fields, tap tempo, sync mode and quantized start |
 | `src/audio/useInstrumentPlayer.ts` | Routes computer keys and parsed MIDI notes to the current instrument and manages held notes |
+| `src/components/CardKnob.tsx` | Rotary control used for card level, filter cutoff, and resonance. A native range input provides keyboard operation. |
 | `src/audio/loopMidi.ts`, `src/components/LoopMidiControl.tsx` | Loop transport and overdub bindings for a MIDI note or momentary CC input |
 | `src/audio/useMidiInput.ts`, `src/audio/midiMessages.ts` | Permission, input selection, device events, channel filtering and note-message decoding |
 | `src/components/InstrumentControls.tsx` | Root note, voice count, hold mode and collapsible envelope and velocity controls |
@@ -131,10 +133,9 @@ No additional runtime or test framework should be introduced without a concrete 
 - Each playing or paused sound has its own waveform playhead. It follows the source position, wraps within the selected loop, holds on Pause, and clears on Stop or One-Shot completion. Visible playheads share an animation frame and move by transform. Offscreen markers skip frame updates and catch up when they reappear.
 - The Start and End range sliders update settings on each input change and expose their values in seconds to assistive technology.
 - One-Shot passes the selected duration in source seconds to Tone.js, which handles the playback-rate conversion. A loop with a sharp boundary jump uses a per-voice copy of the selected region with a taper of up to 3 ms of source audio at each end. This keeps the stored source intact and requires an extra in-memory buffer for those active loops.
-- `updateSoundThingSettings()` in `engine.ts` currently stops active playback when sample start or end changes, then invokes the stop callback. Uninterrupted playback while dragging or adjusting the sample boundaries is **not currently supported**.
 - Start and End handle drags leave the active region playing while the selection is drafted. On release the new region takes over with a short crossfade. The new player preserves the source position when it falls inside the updated region and starts from the new boundary otherwise. This works for one-shots, regular loops and tempo-synced loops.
+- **Fade In** and **Fade Out** apply smooth volume curves to the selected sample region. They use source seconds, so a faster playback rate shortens their audible duration. If the region is shorter than the combined fades, playback and the waveform shorten both proportionally while retaining the settings. The player prepares the faded region on release of a knob drag and switches over at the current position.
 - Playback-rate or loop-mode changes recreate the active player at the calculated current position. Volume changes update the existing player.
-- The user has expressed interest in eventually keeping playback available while adjusting sample start/end. This is an open interaction/audio-engine refinement, not a blocker or an instruction to implement immediately. Before changing the engine, decide whether boundary edits should affect the current voice live, apply on the next trigger, or offer both behaviors.
 
 ### Instruments and MIDI
 
@@ -143,7 +144,8 @@ No additional runtime or test framework should be introduced without a concrete 
 - **Enable MIDI** requests input access on a click with SysEx disabled. The toolbar lists connected inputs, defaults to Omni and allows one-channel filtering. Computer keys cover C4–C5 and are ignored while editing fields or using modifier shortcuts. [Web MIDI API](https://www.w3.org/TR/webmidi/)
 - Loop cards learn **Play / Stop**, **Overdub**, and **Undo overdub** from the selected MIDI input. Note-on triggers reserve that note on its learned channel. Momentary CC triggers fire once as the value crosses into 64–127 and rearm below 64. The performance-note channel filter remains independent. SoundThing rejects conflicting loop assignments and leaves loop MIDI bindings off of duplicated cards. [MIDI Association message summary](https://midi.org/summary-of-midi-1-0-messages)
 - On reload SoundThing queries the browser's saved permission and reconnects only if it is granted. Audio resumes on an eligible page interaction. [Web Audio autoplay](https://developer.mozilla.org/en-US/docs/Web/API/Web_Audio_API/Best_practices#autoplay_policy)
-- **Play through** lets the selected region finish when the player releases a key. **Loop held** repeats the region and uses the configured envelope release on key-up.
+- The keyboard strip marks the root note and tracks held notes from the computer keyboard or MIDI. The **Pitch** knob saves an offset of up to 24 semitones in either direction and retunes held notes. MIDI pitch bend adds up to two semitones to that offset.
+- **Play through** lets the selected region finish when the player releases a key. **Gate** releases the note early if the key is lifted before the end. **Loop held** repeats the region and uses the configured envelope release on key-up.
 
 ### Master tempo and sync
 
@@ -153,6 +155,8 @@ No additional runtime or test framework should be introduced without a concrete 
 
 ### Canvas
 
+- Sound cards use a shared, approximately square footprint at rest and grow when details or the expanded waveform are open. Start, End, Level, filter cutoff, and resonance use vertical-drag knobs with displayed values and native keyboard adjustment.
+- **Zoom to selection**, **Drag audio**, and the grip on the selected waveform act on the waveform selection. Copies to an empty card, the canvas or a pad share the source and carry fade settings. When a region with fades is appended to a sample, the clip keeps those fades in its audio so they follow it through reordering. A combined card lists sequential clips. The **Record from** field and layer count belong to overdub, with **Undo last layer** on the card.
 - Left-drag on empty canvas space selects intersecting sound things (`selectionOnDrag`, partial selection).
 - Dragging selected sound things moves the selection; ordinary node dragging remains available.
 - Middle-drag pans the canvas background. Over a zoomed waveform, it pans that waveform.
@@ -165,8 +169,10 @@ No additional runtime or test framework should be introduced without a concrete 
 ### Drum racks
 
 - **Create drum rack** makes a new card from the selected region of a sampler. Each rack references the original source ID. Deleting the sample card preserves audio while a rack still references it.
-- Transient, beat and equal-region modes generate markers within the selected region. Double-click to add a marker or drag an existing marker to move it. Manual mode also offers a split control. The inspector edits start time, level and choke group per pad. The initial marker is anchored to the region boundary.
-- Click pads directly, or select or arm the rack for the computer keys printed on the pads and MIDI notes 36–127. The pad overview shows occupied slots and switches banks by click or arrow key. The computer keyboard follows the selected bank. Rack hits use one-shot voices on the shared master output. Triggering a pad in a choke group quickly releases other pads assigned to that group in the same rack.
+- Transient, beat and equal-region modes generate markers within the selected range. Clicking the waveform selects the slice at that time, and double-clicking adds a marker. Drag a flag at the top to move it. The first flag can move back to the beginning of the source and forward up to the minimum spacing from the next marker or rack end.
+- Each rack has up to six complete banks of 16 pads. Slicing expands the bank count to fit the detected or requested slices. The **Banks** selector sets the count manually. Drag a selected waveform region or audio file onto any slot. The overview switches banks by click, arrow key, or drag hover.
+- The rack **Default** provides Trigger or Gate for all pads that inherit it. Trigger plays through. Gate releases on computer-key up, MIDI note off or pointer release. The selected pad's sound panel allows a mode override and edits its fades, pitch offset and ADSR.
+- Click pads directly, or select or arm the rack for the printed computer keys and MIDI. Pads 1–92 retain notes 36–127 and the last four use notes 32–35. The pad lights follow active voices, separately from the edit selection. Playing a pad in a **Mute group** releases the other pads in that group in the same rack.
 
 ## Persisted data and compatibility
 
@@ -207,7 +213,7 @@ Stored sound-thing fields, defined in `src/storage/workspace.ts` and assembled f
 
 ### Sampler settings and invariants
 
-`PlaybackSettings` is defined in `src/audio/engine.ts` and currently includes:
+`PlaybackSettings` is defined in `src/audio/playback.ts` and includes these fields.
 
 - `playbackRate`
 - `volumeDb`
@@ -215,6 +221,7 @@ Stored sound-thing fields, defined in `src/storage/workspace.ts` and assembled f
 - `sampleStart`
 - `sampleEnd`
 - `loopStart` and `loopEnd` (legacy-compatible persisted fields; the current playback loop uses the selected sample region instead)
+- Optional `fadeIn` and `fadeOut` in source seconds for sample cards and instruments. Pads hold their own fades and may also store an envelope, gate mode, and pitch offset.
 
 The workspace and project-file modules normalize sample boundaries. The minimum selected region is up to 10 ms, limited by source duration. The intended invariant is `0 <= sampleStart < sampleEnd <= duration`. Sample-region positions are measured in seconds relative to the original source; future tempo values are planned in BPM and beat positions. Do not rename or remove persisted fields without a migration or compatibility mapping.
 
@@ -229,7 +236,7 @@ Instrument settings persist the root note, polyphony, hold mode, attack, decay, 
 - Each project audio-source entry includes source metadata and an `archivePath`; the audio bytes are stored at that path.
 - The loader validates the archive, manifest, sound-thing fields, source metadata, archive paths, byte lengths and source references before returning an imported project.
 - Legacy sound things without sampler boundary fields default to the full source on load.
-- The loader reads versions 1–9. A missing master tempo in older files defaults to 120 BPM. Versions 4 and up validate rack settings and pad lists. Versions 5 and up validate dropped pad and composite region sources. Versions 6 and up validate stored filter settings and single-output routes with existing destinations. Versions 7 and up carry overdub checkpoints and their audio. Versions 8 and up validate loop MIDI bindings and retain the selected overdub input. Version 9 also stores blank-card MIDI Record bindings and valid input and length settings. Exports use the earliest version that can represent their settings.
+- The loader reads versions 1–12. A missing master tempo in older files defaults to 120 BPM. Versions 4 and up validate rack settings and pad lists. Versions 5 and up validate dropped pad and composite region sources. Versions 6 and up validate stored filter settings and single-output routes with existing destinations. Versions 7 and up carry overdub checkpoints and their audio. Versions 8 and up validate loop MIDI bindings and retain the selected overdub input. Versions 9 and up store blank-card MIDI Record bindings and valid input and length settings. Version 10 adds sample fades, version 11 adds note and pad voice settings, and version 12 adds instrument tuning, rack trigger defaults and pads 93–96. Partial banks in older projects round up to a full bank. Exports use the earliest version that can represent their settings.
 
 ### Current project-open and storage behavior
 
@@ -330,7 +337,8 @@ The build spec maps its milestones to the design document's stages. The sequence
 
 ## Recording and sample editing
 
-- Insert silence splits audio at a point or adds a gap between existing regions. It keeps preceding and following audio and shifts the following material by the gap length. Optional 3 ms fades apply at the join. Sample cards save the gap as an editable region in the existing archive format. Instruments and pads adopt rendered audio and retain their settings.
+- **Silence selection** quiets the selected audio at the same length. **Add a gap** inserts time before or after the selection, at a source time, or between clips. It retains the whole source and sets sample and instrument playback to the resulting full length. Pad gaps affect the pad's region. Optional 3 ms fades smooth the edit.
+- **Keep selection** trims a sample or instrument to its playback range. **Reverse** flips the full waveform and mirrors the playback region. Combined cards retain their clip list in the new order or range. **Reverse pad** edits the selected slot's audio independently. The edits use managed audio sources and the existing archive format and Undo history.
 - The open canvas holds 200 undo steps. History covers card layout, creation, deletion, playback settings, audio edits, pad assignments, and project tempo. A pointer drag is one step. Playback, selection, viewport changes and bank browsing are session controls. Saving keeps history available. Closing, reloading, or switching workspaces clears it.
 
 - Blank-card **Record loop** captures PCM from the master mix or a browser audio input. The input is left out of speaker monitoring during capture. One take can be active at a time. Manual recording stops on command or at two minutes. Fixed capture starts at the next bar and uses the chosen number of audio frames for 1, 2, 4 or 8 bars. Master BPM stays fixed during a fixed take. Playback joins the current clock phase once the sound is ready. The optional phase marker is saved with existing tempo settings. Older versions can still play the WAV.
@@ -338,6 +346,7 @@ The build spec maps its milestones to the design document's stages. The sequence
 - **Overdub** starts at the playing region's next wrap and captures a single cycle from the microphone or the sum of other cards before filter routing. The rendered mix keeps the base region, rate, and tempo. A short phase-preserving crossfade swaps it into playback. **Undo overdub** swaps back to the previous mix. The workspace and archive retain up to 200 checkpoints per card. Each checkpoint uses a full audio source and counts toward storage. Destructive region edits such as combining or inserting silence operate on the current mix and clear its overdub stack as part of that undoable edit.
 - The overdub input picker also accepts a single named sample, instrument, or drum rack. It taps that card's audio before filter routing and supports cards that begin playing after the overdub is armed. If the input card is deleted during a take, capture is cancelled and the user chooses another input before starting again.
 - Toolbar recording taps the live master output. The browser provides audio input and shared audio after the user chooses a source. The app can include those inputs in the take without sending them to the speakers.
+- The recording monitor reads peaks from each channel of the recorder's own feed. The toolbar and card previews show a rolling waveform and elapsed audio-clock time only during active capture. Fixed lengths show progress along the bottom of the waveform. The display keeps a fixed-size history and releases its frame callback when the take ends or is cancelled.
 - A combined card plays a rendered WAV with regions placed sequentially. Its ordered region list retains source IDs and sample times so editing and reopening work with the original audio. The render accepts up to 64 regions and ten minutes of total duration.
 - Confirm physical input and a browser-provided shared audio source during acceptance. Use the live-looping design to prioritize future routing, capture, and performance work.
 

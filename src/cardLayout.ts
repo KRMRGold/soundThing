@@ -3,14 +3,16 @@ type Card = { id: string; position: Point; measured?: { width?: number; height?:
 type Bounds = { left: number; top: number; right: number; bottom: number };
 
 export const cardGap = 12;
+export const defaultCardWidth = 360;
+const defaultCardHeight = 400;
 const epsilon = 0.001;
 
 function bounds(card: Card, position = card.position): Bounds {
   return {
     left: position.x,
     top: position.y,
-    right: position.x + (card.measured?.width ?? 300),
-    bottom: position.y + (card.measured?.height ?? 400),
+    right: position.x + (card.measured?.width ?? defaultCardWidth),
+    bottom: position.y + (card.measured?.height ?? defaultCardHeight),
   };
 }
 

@@ -1,5 +1,7 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import { makeToneWav } from "../fixtures/audio";
+import type { PlaybackSettings } from "../../src/audio/playback";
+import type { SampleTempo } from "../../src/audio/tempo";
 
 const tones = makeToneWav({ segments: [440, 880, 1320].map((freq) => ({ freq, seconds: 1 })) });
 
@@ -39,14 +41,14 @@ async function expectFrequency(page: Page, frequency: number) {
   }, frequency), { intervals: [40, 60, 90], message: `Expected ${frequency} Hz from the sampler` }).toBe(true);
 }
 
-async function renderRegion(page: Page, settings: { playbackRate: number; loop: boolean; sampleStart: number; sampleEnd: number }, seconds: number) {
-  return page.evaluate(async ({ bytes, settings, seconds }) => {
+async function renderRegion(page: Page, settings: Partial<PlaybackSettings>, seconds: number, tempo?: SampleTempo) {
+  return page.evaluate(async ({ bytes, settings, seconds, tempo }) => {
     const { registerAudioSource, playSoundThing, disposeAudioEngine, normalizePlaybackSettings } = await import("/src/audio/engine.ts");
     const hooks = window.__soundthingTest!;
     const wav = new Blob([Uint8Array.from(atob(bytes), (character) => character.charCodeAt(0))], { type: "audio/wav" });
     const rendered = await hooks.renderOffline(async () => {
       const decoded = await registerAudioSource("offline-source", wav);
-      await playSoundThing("offline-card", "offline-source", normalizePlaybackSettings({ ...settings, volumeDb: 0 }, decoded.duration));
+      await playSoundThing("offline-card", "offline-source", normalizePlaybackSettings({ ...settings, volumeDb: 0 }, decoded.duration), undefined, tempo);
     }, seconds, 1, 24_000);
     try {
       return Array.from(rendered.getChannelData(0));
@@ -54,7 +56,7 @@ async function renderRegion(page: Page, settings: { playbackRate: number; loop: 
       rendered.dispose();
       disposeAudioEngine();
     }
-  }, { bytes: Buffer.from(tones).toString("base64"), settings, seconds });
+  }, { bytes: Buffer.from(tones).toString("base64"), settings, seconds, tempo });
 }
 
 function toneAmplitude(samples: number[], frequency: number, from: number, to: number) {
@@ -109,9 +111,19 @@ test("waveform zoom reveals raw samples while region handles, playhead and panni
   await expect(wave.locator(".waveform-playhead")).toBeVisible();
   await pan.press("End");
   await expect(wave.locator(".waveform-playhead")).toBeHidden();
-  await card.getByRole("button", { name: "Region", exact: true }).click();
+  await card.getByRole("button", { name: "Zoom to selection", exact: true }).click();
+  await expect(wave.locator(".waveform-playhead")).toBeVisible();
+  const getSelection = () => Promise.all(["Start", "End"].map((name) => card.getByRole("slider", { name, exact: true }).getAttribute("value")));
+  const selection = await getSelection();
+  const full = card.getByRole("button", { name: "Full", exact: true });
+  await full.click();
+  await expect(full).toHaveAttribute("aria-pressed", "true");
+  await expect(pan).toBeHidden();
+  expect(await visible()).toEqual([0, 3]);
+  expect(await getSelection()).toEqual(selection);
   await expect(wave.locator(".waveform-playhead")).toBeVisible();
   await card.getByRole("button", { name: "Stop", exact: true }).click();
+  await card.getByRole("button", { name: "Zoom to selection", exact: true }).click();
 
   const zoom = card.getByRole("button", { name: "Zoom waveform in" });
   await zoom.evaluate((button: HTMLButtonElement) => {
@@ -269,6 +281,48 @@ for (const playbackRate of [0.5, 1, 2]) {
   });
 }
 
+for (const mode of ["One-Shot", "Loop", "Tempo-synced Loop"] as const) {
+  test(`${mode} fades the selected audio at both edges`, async ({ page }) => {
+    const loop = mode !== "One-Shot";
+    const tempo = mode === "Tempo-synced Loop" ? { originalBpm: 120, sync: "repitch", quantize: "none" } as const : undefined;
+    const samples = await renderRegion(page, { loop, sampleStart: 1, sampleEnd: 2, fadeIn: 0.2, fadeOut: 0.3 }, loop ? 2.1 : 1.1, tempo);
+    for (const pass of loop ? [0, 1] : [0]) {
+      expect(toneAmplitude(samples, 880, pass + 0.025, pass + 0.055)).toBeLessThan(0.04);
+      expect(toneAmplitude(samples, 880, pass + 0.36, pass + 0.56)).toBeGreaterThan(0.2);
+      expect(toneAmplitude(samples, 880, pass + 0.93, pass + 0.98)).toBeLessThan(0.04);
+    }
+    if (!loop) expect(toneAmplitude(samples, 880, 1.01, 1.09)).toBeLessThan(0.001);
+  });
+}
+
+test("fade knobs commit with playback running and undo leaves the playhead active", async ({ page }) => {
+  const card = await importSampler(page);
+  await card.getByRole("combobox", { name: "Mode" }).selectOption("loop");
+  await card.getByRole("button", { name: "Play", exact: true }).click();
+  const fadeIn = card.getByRole("slider", { name: "Fade In", exact: true });
+  const fadeOut = card.getByRole("slider", { name: "Fade Out", exact: true });
+  const inGuide = card.locator(".waveform-fade.in");
+  const outGuide = card.locator(".waveform-fade.out");
+  const playhead = card.locator(".waveform-playhead");
+  await expect(playhead).toBeVisible();
+  const bounds = (await fadeIn.boundingBox())!;
+  const x = bounds.x + bounds.width / 2;
+  const y = bounds.y + bounds.height / 2;
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await page.mouse.move(x, y - 15, { steps: 4 });
+  expect(Number(await fadeIn.inputValue())).toBeGreaterThan(0.2);
+  await expect(inGuide).toHaveCount(0);
+  await page.mouse.up();
+  await expect(inGuide).toBeVisible();
+  await fadeOut.press("ArrowRight");
+  await expect(fadeOut).toHaveValue("0.005");
+  await expect(outGuide).toBeVisible();
+  await page.getByRole("button", { name: "Undo", exact: true }).click();
+  await expect(outGuide).toHaveCount(0);
+  await expect(playhead).toBeVisible();
+});
+
 test("Loop stays in range for four repeats and limits sharp sample jumps at the wrap", async ({ page }) => {
   const loopLength = 0.21;
   const samples = await renderRegion(page, { playbackRate: 1, loop: true, sampleStart: 1.05, sampleEnd: 1.26 }, 0.9);
@@ -312,6 +366,7 @@ test("shared audio keeps independent regions, rate and level through playback an
   const first = page.locator(".sound-thing").first();
   const second = page.locator(".sound-thing").last();
   await expect(page.locator(".sound-thing")).toHaveCount(2);
+  await page.getByRole("button", { name: "Fit View" }).click();
 
   await dragRegion(page, first, 0.08, 0.28);
   await dragRegion(page, second, 0.42, 0.59);
@@ -335,6 +390,8 @@ test("shared audio keeps independent regions, rate and level through playback an
   await first.getByRole("button", { name: "Stop" }).press("Enter");
   await second.getByRole("button", { name: "Stop" }).press("Enter");
 
+  await first.getByRole("slider", { name: "Fade In", exact: true }).press("ArrowRight");
+  await second.getByRole("slider", { name: "Fade Out", exact: true }).press("ArrowRight");
   const expected = [first, second];
   const readSettings = (sampler: Locator) => Promise.all([
     regionControl(sampler, "Start").inputValue(),
@@ -342,9 +399,12 @@ test("shared audio keeps independent regions, rate and level through playback an
     sampler.getByRole("slider", { name: "Rate" }).inputValue(),
     sampler.getByRole("slider", { name: "Level" }).inputValue(),
     sampler.getByRole("combobox", { name: "Mode" }).inputValue(),
+    sampler.getByRole("slider", { name: "Fade In", exact: true }).inputValue(),
+    sampler.getByRole("slider", { name: "Fade Out", exact: true }).inputValue(),
   ]);
   const settings = await Promise.all(expected.map(readSettings));
   expect(Number(settings[0][1])).toBeLessThan(Number(settings[1][0]));
+  expect(settings.map((fields) => fields.slice(-2))).toEqual([["0.005", "0"], ["0", "0.005"]]);
   const download = page.waitForEvent("download");
   await page.getByRole("button", { name: "Save project" }).click();
   const path = testInfo.outputPath("sampler.soundthing");

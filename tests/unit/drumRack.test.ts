@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { detectOnsets, makePad, normalizeDrumRack, padsPerPage, sliceRack } from "../../src/audio/drumRack";
+import { detectOnsets, makePad, midiNoteForPad, normalizeDrumRack, padForMidiNote, padsPerPage, padUsesGate, rackPadCount, sliceRack } from "../../src/audio/drumRack";
 
 test("detects isolated click attacks across channels to within 10 ms and ignores silence", () => {
   for (const rate of [24_000, 44_100, 48_000]) {
@@ -32,5 +32,34 @@ test("creates ordered beat and equal markers and clamps imported manual pads", (
   const regions = sliceRack({ ...beat, mode: "region", regions: 3 }, 0.25, 2.25);
   expect(regions.pads[1].start).toBeCloseTo(0.25 + 2 / 3);
   const manual = normalizeDrumRack({ ...regions, mode: "manual", pads: [makePad(2.25), makePad(1.5), makePad(0.75), makePad(0.752), makePad(-20)] }, 0.25, 2.25);
-  expect(manual.pads.map(({ start }) => start)).toEqual([0.25, 0.75, 1.5]);
+  expect(manual.pads.map(({ start }) => start)).toEqual([0.75, 1.5]);
+  expect(normalizeDrumRack({ ...manual, pads: [makePad(0.125), manual.pads[1]] }, 0.25, 2.25)
+    .pads.map(({ start }) => start)).toEqual([0.125, 1.5]);
+});
+
+test("slicing opens complete banks and preserves existing MIDI notes through pad 92", () => {
+  const rack = normalizeDrumRack(undefined, 0, 4);
+  const sliced = sliceRack({ ...rack, mode: "region", regions: 20 }, 0, 4);
+  expect(sliced.pads).toHaveLength(20);
+  expect(rackPadCount(sliced)).toBe(32);
+  const sampleRate = 24_000;
+  const samples = new Float32Array(sampleRate * 4);
+  for (let hit = 1; hit <= 20; hit += 1) samples[hit * 2400] = 0.8;
+  const audio = { sampleRate, numberOfChannels: 1, getChannelData: () => samples } as AudioBuffer;
+  const detected = sliceRack(rack, 0, 4, audio);
+  expect(detected.pads).toHaveLength(21);
+  expect(rackPadCount(detected)).toBe(32);
+  expect(rackPadCount(normalizeDrumRack({ ...rack, padCount: 92 }, 0, 4))).toBe(96);
+  const notes = Array.from({ length: 96 }, (_, index) => midiNoteForPad(index));
+  expect(notes.slice(0, 92)).toEqual(Array.from({ length: 92 }, (_, index) => index + 36));
+  expect(notes.slice(92)).toEqual([32, 33, 34, 35]);
+  expect(notes.map(padForMidiNote)).toEqual(Array.from({ length: 96 }, (_, index) => index));
+});
+
+test("pads inherit the rack mode unless they explicitly choose Trigger or Gate", () => {
+  const rack = normalizeDrumRack(undefined, 0, 1);
+  expect(padUsesGate(rack, makePad(0))).toBe(false);
+  expect(padUsesGate(rack, { gate: true })).toBe(true);
+  expect(padUsesGate({ ...rack, triggerMode: "gate" }, makePad(0))).toBe(true);
+  expect(padUsesGate({ ...rack, triggerMode: "gate" }, { gate: false })).toBe(false);
 });

@@ -16,7 +16,7 @@ export const loopMidiContext = createContext({
 
 export default function LoopMidiControl({ id, bindings, blank = false }: { id: string; bindings?: LoopMidiBindings; blank?: boolean }) {
   const { enabled, connected, pending, blocked, error, learning, enable, learn, clear, cancel } = useContext(loopMidiContext);
-  return <details className="sample-tempo nodrag nopan nowheel" onToggle={(event) => {
+  return <details className="loop-midi nodrag nopan nowheel" onToggle={(event) => {
     if (!event.currentTarget.open) cancel(id);
   }}>
     <summary>MIDI Learn</summary>

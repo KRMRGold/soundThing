@@ -1,13 +1,20 @@
 import { isBpm } from "./tempo";
+import { isAmpEnvelope, maxTransposeSemitones, normalizeTuning, type AmpEnvelope } from "./instrumentSettings";
+import { normalizeSampleFades, validSampleFades, type SampleFades } from "./playback";
 
 export const firstPadNote = 36;
 export const padKeys = ["Z", "X", "C", "V", "A", "S", "D", "F", "Q", "W", "E", "R", "1", "2", "3", "4"];
 export const padsPerPage = padKeys.length;
-export const maxDrumPads = 128 - firstPadNote;
+export const legacyMaxDrumPads = 128 - firstPadNote;
+export const maxDrumBanks = Math.ceil(legacyMaxDrumPads / padsPerPage);
+export const maxDrumPads = maxDrumBanks * padsPerPage;
+const extraPadNote = 128 - maxDrumPads;
 export const minimumSlice = 0.008;
 
 export type SliceMode = "transient" | "beat" | "region" | "manual";
-export type DrumPad = { start: number; volumeDb: number; choke: number };
+export type PadTriggerMode = "trigger" | "gate";
+export type PadVoiceSettings = SampleFades & { envelope?: AmpEnvelope; gate?: boolean; tune?: number };
+export type DrumPad = PadVoiceSettings & { start: number; volumeDb: number; choke: number };
 export type PadSample = DrumPad & { sourceId: string; name: string; end: number };
 export type DrumRackSettings = {
   mode: SliceMode;
@@ -17,31 +24,71 @@ export type DrumRackSettings = {
   regions: number;
   pads: DrumPad[];
   padCount?: number;
+  triggerMode?: PadTriggerMode;
   samples?: Record<number, PadSample>;
 };
 
 export function rackPadCount(rack: DrumRackSettings) {
-  return rack.padCount ?? padsPerPage;
+  return fullBankCount(rack.padCount ?? padsPerPage);
+}
+
+function fullBankCount(padCount: number) {
+  return Math.min(maxDrumBanks, Math.max(1, Math.ceil(padCount / padsPerPage))) * padsPerPage;
+}
+
+export function midiNoteForPad(index: number) {
+  return index < legacyMaxDrumPads ? firstPadNote + index : extraPadNote + index - legacyMaxDrumPads;
+}
+
+export function padForMidiNote(note: number) {
+  if (note >= firstPadNote) return note - firstPadNote;
+  return note >= extraPadNote ? legacyMaxDrumPads + note - extraPadNote : -1;
+}
+
+export function padUsesGate(rack: DrumRackSettings, pad: PadVoiceSettings | undefined) {
+  return pad?.gate ?? (rack.triggerMode === "gate");
 }
 
 export function makePad(start: number): DrumPad {
   return { start, volumeDb: 0, choke: 0 };
 }
 
+export function padVoiceSettings(pad: PadVoiceSettings | undefined): PadVoiceSettings {
+  return {
+    ...normalizeSampleFades(pad ?? {}),
+    ...(isAmpEnvelope(pad?.envelope) && { envelope: pad.envelope }),
+    ...(typeof pad?.gate === "boolean" && { gate: pad.gate }),
+    ...normalizeTuning(pad?.tune),
+  };
+}
+
+export function hasPadVoiceSettings(pad: PadVoiceSettings) {
+  return Object.keys(padVoiceSettings(pad)).length > 0;
+}
+
+export function validPadVoiceSettings(pad: Record<string, unknown>, supported: boolean) {
+  const { fadeIn, fadeOut, envelope, gate, tune } = pad;
+  if (!supported) return [fadeIn, fadeOut, envelope, gate, tune].every((field) => field === undefined);
+  return validSampleFades({ fadeIn, fadeOut }) && (envelope === undefined || isAmpEnvelope(envelope))
+    && (gate === undefined || typeof gate === "boolean")
+    && (tune === undefined || (typeof tune === "number" && Number.isFinite(tune) && Math.abs(tune) <= maxTransposeSemitones));
+}
+
 export function normalizeDrumRack(value: DrumRackSettings | undefined, start: number, end: number): DrumRackSettings {
-  const pads = [makePad(start)];
+  const pads: DrumPad[] = [];
   for (const pad of Array.isArray(value?.pads) ? value.pads : []) {
-    if (!pad || !Number.isFinite(pad.start) || pad.start < start || pad.start >= end) continue;
+    if (!pad || !Number.isFinite(pad.start) || pad.start < 0 || pad.start >= end) continue;
     const normalized = {
       start: pad.start,
       volumeDb: Number.isFinite(pad.volumeDb) ? Math.max(-60, Math.min(6, pad.volumeDb)) : 0,
       choke: Number.isInteger(pad.choke) && pad.choke >= 1 && pad.choke <= 4 ? pad.choke : 0,
+      ...padVoiceSettings(pad),
     };
-    if (pad.start === start) pads[0] = normalized;
-    else pads.push(normalized);
+    pads.push(normalized);
   }
-  const sliced = [pads[0]];
-  for (const pad of pads.slice(1).sort((a, b) => a.start - b.start)) {
+  const sorted = pads.sort((a, b) => a.start - b.start);
+  const sliced = [sorted[0] ?? makePad(start)];
+  for (const pad of sorted.slice(1)) {
     if (sliced.length === maxDrumPads || pad.start > end - minimumSlice) break;
     if (pad.start >= sliced[sliced.length - 1].start + minimumSlice) sliced.push(pad);
   }
@@ -49,11 +96,12 @@ export function normalizeDrumRack(value: DrumRackSettings | undefined, start: nu
   for (const [key, sample] of Object.entries(value?.samples ?? {})) {
     const index = Number(key);
     if (!Number.isInteger(index) || index < 0 || index >= maxDrumPads || !isPadSample(sample)) continue;
-    samples[index] = sample;
+    const { sourceId, name, start, end, volumeDb, choke } = sample;
+    samples[index] = { sourceId, name, start, end, volumeDb, choke, ...padVoiceSettings(sample) };
   }
   const occupied = Math.max(sliced.length, ...Object.keys(samples).map((key) => Number(key) + 1));
   const requested = Number.isInteger(value?.padCount) ? Math.min(maxDrumPads, value!.padCount!) : padsPerPage;
-  const padCount = Math.max(1, occupied, requested);
+  const padCount = fullBankCount(Math.max(occupied, requested));
   return {
     mode: value?.mode === "beat" || value?.mode === "region" || value?.mode === "manual" ? value.mode : "transient",
     sensitivity: typeof value?.sensitivity === "number" && Number.isFinite(value.sensitivity) ? Math.max(0, Math.min(100, value.sensitivity)) : 60,
@@ -62,6 +110,7 @@ export function normalizeDrumRack(value: DrumRackSettings | undefined, start: nu
     regions: Number.isInteger(value?.regions) ? Math.max(1, Math.min(maxDrumPads, value!.regions)) : 4,
     pads: sliced,
     ...(padCount !== padsPerPage && { padCount }),
+    ...(value?.triggerMode === "gate" && { triggerMode: "gate" }),
     ...(Object.keys(samples).length > 0 && { samples }),
   };
 }
@@ -112,15 +161,15 @@ export function detectOnsets(channels: Float32Array[], rate: number, start: numb
 
 export function sliceRack(rack: DrumRackSettings, start: number, end: number, audio?: AudioBuffer) {
   if (rack.mode === "manual") return rack;
-  const capacity = rackPadCount(rack);
   let markers: number[];
   if (rack.mode === "transient") {
     if (!audio) return rack;
     const channels = Array.from({ length: audio.numberOfChannels }, (_, index) => audio.getChannelData(index));
-    markers = detectOnsets(channels, audio.sampleRate, start, end, rack.sensitivity, capacity - 1);
+    markers = detectOnsets(channels, audio.sampleRate, start, end, rack.sensitivity, maxDrumPads - 1);
   } else {
     const step = rack.mode === "beat" ? 60 / rack.bpm * rack.beatDivision : (end - start) / rack.regions;
-    markers = Array.from({ length: capacity - 1 }, (_, index) => start + step * (index + 1)).filter((time) => time < end);
+    const count = rack.mode === "region" ? rack.regions : maxDrumPads;
+    markers = Array.from({ length: count - 1 }, (_, index) => start + step * (index + 1)).filter((time) => time < end);
   }
   const pads = [start, ...markers].map((time) => rack.pads.find((pad) => pad.start === time) ?? makePad(time));
   return normalizeDrumRack({ ...rack, pads }, start, end);

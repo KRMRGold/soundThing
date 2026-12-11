@@ -44,6 +44,23 @@ test("round-trips sampler settings and stores shared audio only once", async () 
   expect(new Uint8Array(await imported.audioSources[0].blob.arrayBuffer())).toEqual(tone);
 });
 
+test("round-trips per-card sample fades with a shared source in version 10", async () => {
+  const faded = { ...thing, fadeIn: 0.06, fadeOut: 0.15 };
+  const dry = { ...thing, id: "dry" };
+  const archive = await createProjectFile([faded, dry], [source]);
+  const contents = unzipSync(new Uint8Array(await archive.arrayBuffer()));
+  const manifest = JSON.parse(strFromU8(contents["manifest.json"]));
+  expect(manifest.version).toBe(10);
+  const imported = await readProjectFile(new File([archive], "fades.soundthing"));
+  expect(imported.soundThings).toEqual([faded, dry]);
+  expect(imported.audioSources).toHaveLength(1);
+  expect(new Uint8Array(await imported.audioSources[0].blob.arrayBuffer())).toEqual(tone);
+
+  manifest.soundThings[0].fadeIn = -0.06;
+  contents["manifest.json"] = strToU8(JSON.stringify(manifest));
+  await expect(readProjectFile(new File([zipSync(contents)], "invalid-fade.soundthing"))).rejects.toThrow("invalid sample fades");
+});
+
 test("round-trips instrument settings in version 2 with shared sampler audio", async () => {
   const instrument = { ...defaultInstrument, rootNote: 48, hold: "loop" as const, polyphony: 3, velocitySensitivity: 0.3 };
   const archive = await createProjectFile([thing, { ...thing, id: "instrument", mode: "instrument", instrument }], [source]);
@@ -57,9 +74,61 @@ test("round-trips instrument settings in version 2 with shared sampler audio", a
   delete manifest.soundThings[1].instrument.attack;
   contents["manifest.json"] = strToU8(JSON.stringify(manifest));
   await expect(readProjectFile(new File([zipSync(contents)], "incomplete.soundthing"))).rejects.toThrow("invalid instrument settings");
-  manifest.version = 10;
+  manifest.version = 13;
   contents["manifest.json"] = strToU8(JSON.stringify(manifest));
-  await expect(readProjectFile(new File([zipSync(contents)], "unsupported.soundthing"))).rejects.toThrow("unsupported format version (10)");
+  await expect(readProjectFile(new File([zipSync(contents)], "unsupported.soundthing"))).rejects.toThrow("unsupported format version (13)");
+});
+
+test("round-trips complete banks, rack defaults, explicit Trigger and instrument pitch in format 12", async () => {
+  const rack = normalizeDrumRack(undefined, thing.sampleStart, thing.sampleEnd);
+  rack.triggerMode = "gate";
+  rack.padCount = 96;
+  rack.pads[0] = { ...rack.pads[0], gate: false };
+  rack.samples = { 95: { ...rack.pads[0], sourceId: source.id, name: source.name, end: 0.7 } };
+  const drums = { ...thing, id: "drums", mode: "drumRack" as const, rack };
+  const instrument = { ...thing, id: "instrument", mode: "instrument" as const, instrument: { ...defaultInstrument, tune: -7 } };
+  const archive = await createProjectFile([drums, instrument], [source]);
+  const contents = unzipSync(new Uint8Array(await archive.arrayBuffer()));
+  const manifest = JSON.parse(strFromU8(contents["manifest.json"]));
+  expect(manifest.version).toBe(12);
+  expect((await readProjectFile(new File([archive], "rack-defaults.soundthing"))).soundThings).toEqual([drums, instrument]);
+  manifest.soundThings[0].rack.triggerMode = "loop";
+  contents["manifest.json"] = strToU8(JSON.stringify(manifest));
+  await expect(readProjectFile(new File([zipSync(contents)], "invalid-trigger.soundthing"))).rejects.toThrow("invalid drum rack pads");
+});
+
+test("opens a legacy 92-pad rack in a complete last bank and keeps its loaded pad", async () => {
+  const rack = normalizeDrumRack(undefined, thing.sampleStart, thing.sampleEnd);
+  const loaded = { ...rack.pads[0], sourceId: source.id, name: source.name, end: 0.7 };
+  rack.padCount = 92;
+  rack.samples = { 91: loaded };
+  const drums = { ...thing, id: "drums", mode: "drumRack" as const, rack };
+  const archive = await createProjectFile([drums], [source]);
+  const contents = unzipSync(new Uint8Array(await archive.arrayBuffer()));
+  const manifest = JSON.parse(strFromU8(contents["manifest.json"]));
+  manifest.version = 5;
+  manifest.soundThings[0].rack.padCount = 92;
+  contents["manifest.json"] = strToU8(JSON.stringify(manifest));
+  const opened = await readProjectFile(new File([zipSync(contents)], "legacy-bank.soundthing"));
+  expect(opened.soundThings[0].rack).toMatchObject({ padCount: 96, samples: { 91: loaded } });
+});
+
+test("round-trips instrument fades and the sound settings of slices and loaded pads in format 11", async () => {
+  const instrument = { ...thing, id: "instrument", mode: "instrument" as const, fadeOut: 0.04,
+    instrument: { ...defaultInstrument, hold: "gate" as const } };
+  const rack = normalizeDrumRack(undefined, thing.sampleStart, thing.sampleEnd);
+  const envelope = { attack: 0.03, decay: 0.12, sustain: 0.65, release: 0.25 };
+  rack.pads[0] = { ...rack.pads[0], start: 0.11, fadeIn: 0.09, gate: true, tune: -3, envelope };
+  rack.samples = { 1: { ...rack.pads[0], sourceId: source.id, name: source.name, end: 0.7, fadeIn: undefined, fadeOut: 0.12 } };
+  const drums = { ...thing, id: "drums", mode: "drumRack" as const, rack };
+  const archive = await createProjectFile([instrument, drums], [source]);
+  const contents = unzipSync(new Uint8Array(await archive.arrayBuffer()));
+  const manifest = JSON.parse(strFromU8(contents["manifest.json"]));
+  expect(manifest.version).toBe(11);
+  expect((await readProjectFile(new File([archive], "note-voices.soundthing"))).soundThings).toEqual([instrument, drums]);
+  manifest.soundThings[1].rack.samples[1].envelope.release = -1;
+  contents["manifest.json"] = strToU8(JSON.stringify(manifest));
+  await expect(readProjectFile(new File([zipSync(contents)], "invalid-envelope.soundthing"))).rejects.toThrow("invalid drum rack pads");
 });
 
 test("round-trips master and original tempo plus sync behavior in format 3", async () => {

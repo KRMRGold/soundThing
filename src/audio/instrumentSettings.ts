@@ -1,13 +1,35 @@
-export type InstrumentSettings = {
-  rootNote: number;
-  polyphony: number;
-  hold: "play-through" | "loop";
+export type AmpEnvelope = {
   attack: number;
   decay: number;
   sustain: number;
   release: number;
-  velocitySensitivity: number;
 };
+
+export type InstrumentSettings = AmpEnvelope & {
+  rootNote: number;
+  polyphony: number;
+  hold: "play-through" | "gate" | "loop";
+  velocitySensitivity: number;
+  tune?: number;
+};
+
+export const maxTransposeSemitones = 24;
+
+export function normalizeTuning(tune: unknown) {
+  return typeof tune === "number" && Number.isFinite(tune) && tune !== 0
+    ? { tune: Math.max(-maxTransposeSemitones, Math.min(maxTransposeSemitones, tune)) }
+    : {};
+}
+
+export const defaultPadEnvelope: AmpEnvelope = { attack: 0.001, decay: 0, sustain: 1, release: 0.08 };
+export const envelopeKeys = ["attack", "decay", "sustain", "release"] as const;
+
+export function isAmpEnvelope(value: unknown): value is AmpEnvelope {
+  return Boolean(value && typeof value === "object" && envelopeKeys.every((key) => {
+    const setting = (value as Partial<AmpEnvelope>)[key];
+    return typeof setting === "number" && Number.isFinite(setting) && setting >= 0 && setting <= instrumentRanges[key][1];
+  }));
+}
 
 export const defaultInstrument: InstrumentSettings = {
   rootNote: 60, polyphony: 8, hold: "play-through",
@@ -27,8 +49,9 @@ export function normalizeInstrumentSettings(value: Partial<InstrumentSettings> =
   }
   return {
     rootNote: Math.round(read("rootNote")), polyphony: Math.round(read("polyphony")),
-    hold: value?.hold === "loop" ? "loop" : "play-through",
+    hold: value?.hold === "loop" || value?.hold === "gate" ? value.hold : "play-through",
     attack: read("attack"), decay: read("decay"), sustain: read("sustain"),
     release: read("release"), velocitySensitivity: read("velocitySensitivity"),
+    ...normalizeTuning(value?.tune),
   };
 }
