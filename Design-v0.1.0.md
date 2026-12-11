@@ -1,7 +1,7 @@
-# Soundthing: Initial Design v0.2.2
+# Soundthing: Initial Design v0.2.3
 
 - **Artifact:** Initial design
-- **Version:** 0.2.2
+- **Version:** 0.2.3
 - **Status:** Living design document; prototype 0.3.0 accepted baseline; candidate 0.4.1 sampler changes user-confirmed as improved; candidate 0.5.0 canvas interaction changes implemented, verification pending
 - **Development workflow:** [Development State Machine Workflow v1.6.0](https://github.com/KRMRGold/Meta-Modules/blob/main/workflows/Development-State-Machine-Workflow.md)
 - **Workflow adoption:** Soundthing initially adopted workflow v1.6.0. It follows the current canonical version by default; this records the starting point, not a permanent version pin.
@@ -183,7 +183,24 @@ The design should distinguish between:
 - **Master tempo:** the workstation-wide tempo reference.
 - **Effective playback tempo:** the tempo at which the sound thing is currently playing after synchronization is applied.
 
-Synchronization must account for more than matching BPM. Loop length, start position, rhythmic phase, and playback behavior may also affect alignment. The exact algorithms and controls remain technical design questions, but the intended user-facing model is master tempo/sync with each sound thing retaining a visible reference to its original tempo.
+Synchronization must account for more than matching BPM. Loop length, start position, rhythmic phase, and playback behavior may also affect alignment.
+
+### DJ-style beatmatching without a timeline
+
+**Design principle: synchronization is a relationship between sound objects, not a constraint imposed by the workspace.** The canvas remains a freeform collection of playable objects. A musical clock provides timing without requiring a visible arrangement timeline, and moving cards does not change their musical timing. A user can experiment with two or more cards independently, bring their beats together while playing, and separate them again.
+
+Build on the existing master BPM, original BPM/manual tap tempo, Repitch, shared phase and Now/Beat/Bar launch controls documented in the README and maintenance guide. The following extensions are future design requirements, not claims of implementation:
+
+- Provide a directly accessible effective BPM control (preferably a rotary knob with precise numeric input) on rhythmic sample cards. BPM and playback rate should be two representations of the same speed relationship in repitch mode: effective BPM = original BPM × playback rate. Do not introduce competing speed controls. Preserve the original BPM as a separate editable reference; allow manual/tap entry, and consider automatic BPM detection later. Non-rhythmic sounds need not have a meaningful BPM.
+- Offer freeform loop selection and musical lengths in beats or bars. For a properly trimmed loop with a known beat count, its original BPM can be derived from its duration. Provide an editable beat origin/phase reference or lightweight beatgrid so matching tempo does not mistakenly imply matching beat positions. Preserve freeform selection and intentional rhythmic offsets.
+- Distinguish **Match BPM** (match another card or the master without imposing phase lock), **Align Beats** (align rhythmic phase to a selected reference, including when cards are already playing), and **Link Sync** (maintain the chosen timing relationship as the reference changes). Consider temporary forward/backward nudging and beat/bar-quantized launch or alignment. Avoid unexpected restarts, audible clicks or disruptive changes; evaluate phase-preserving transitions in use.
+- Support independent/free playback, existing master synchronization, and future card-to-card synchronization. A card can follow a chosen reference card; independently timed groups may coexist. A persistent link should clearly identify its reference and be easy to remove without stopping other sounds. Prefer a simple selection or card control, with inspectable optional sync wires distinct from audio routing. Keep unlinked cards independent; define safe handling of cycles, reference deletion, pause/stop, and relinking before implementation.
+- Preserve intentional speed/pitch coupling through Repitch; offer optional pitch-preserving tempo changes (key/pitch lock) later, after evaluating the existing time-stretch research in the technical decisions record. Automatic beat detection and more elaborate beatgrids are enhancements, not prerequisites for basic manual beatmatching.
+- Keep these controls discoverable during performance and independent of the later hardware-inspired card redesign. Save persistent tempo/beat metadata and sync relationships with the project, support undo where appropriate, and preserve existing projects and free playback.
+
+**Performance acceptance scenario:** Start two correctly trimmed loops at different tempos and phases. Adjust the second card independently; match its BPM to the first, then align their beats without using a timeline. Verify repeated loop boundaries stay aligned even when loop lengths differ by whole beats; link them and change the reference tempo; unlink and adjust one card without changing the other. Confirm a third independent sound is unaffected, moving cards does not change timing, and existing master sync, quantized starts, save/open and free playback still work. Check audible transition quality and timing stability, not just displayed BPM.
+
+Suggested order: expose manual per-card effective BPM using the existing rate model; add beat-length/phase controls and manual alignment; extend the existing clock to optional card references and persistent sync groups; evaluate pitch-preserving stretch and automatic BPM/beat detection later. Exact controls, timing algorithms and scheduling remain implementation decisions informed by practical play.
 
 ## 10. Technology Stack
 
@@ -440,6 +457,7 @@ The intended first MIDI milestone is live playing from a connected keyboard, not
 - Preserve each sound thing's original tempo as reference information.
 - Add tempo matching and synchronized loops.
 - Account for loop length, start position, and rhythmic phase, not only BPM.
+- Extend existing master synchronization toward timeline-free DJ-style beatmatching, independent effective BPM control, explicit tempo/phase alignment, and optional card-to-card sync as described in Section 9.
 
 ### Stage 5 — Add slicing and drum racks
 
