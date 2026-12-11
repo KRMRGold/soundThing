@@ -1,7 +1,7 @@
-# Soundthing: Initial Design v0.2.1
+# Soundthing: Initial Design v0.2.2
 
 - **Artifact:** Initial design
-- **Version:** 0.2.1
+- **Version:** 0.2.2
 - **Status:** Living design document; prototype 0.3.0 accepted baseline; candidate 0.4.1 sampler changes user-confirmed as improved; candidate 0.5.0 canvas interaction changes implemented, verification pending
 - **Development workflow:** [Development State Machine Workflow v1.6.0](https://github.com/KRMRGold/Meta-Modules/blob/main/workflows/Development-State-Machine-Workflow.md)
 - **Workflow adoption:** Soundthing initially adopted workflow v1.6.0. It follows the current canonical version by default; this records the starting point, not a permanent version pin.
@@ -59,6 +59,15 @@ A sound thing has its own identity, playback behavior, controls, and configurati
 - Aim for consistent visual and interaction conventions across sample cards, instruments, drum racks and effects. Use expandable detail for secondary or advanced controls rather than crowding the main surface.
 - Functionality and reliable audio behavior come first. Defer the comprehensive card redesign until the main instrument capabilities and controls are sufficiently mature. Keep parameter values, ranges, units and audio behavior independent of their presentation so the later redesign can reuse existing functionality without rewriting the audio engine.
 - Exact dimensions, appearance, and control arrangements remain open for experimentation. Reason's hardware-inspired racks and physical samplers are useful visual/interaction references, not requirements for copying their layouts.
+
+### Discoverability through use
+
+User feedback: the current overdub and region controls are difficult to understand from seeing and using the cards. Treat usability and discoverability as ongoing functional requirements, not as visual polish deferred until the hardware-inspired redesign. A user should be able to learn the core workflow by interacting with it, without reading a manual.
+
+- Make overdubbing visibly mean adding audio over an existing recording. Identify the destination and recording source, indicate ready, armed, recording, and completed states, and make the latest layer reversible. Preserve loop-boundary recording behavior in Loop mode; support One-Shot overdubbing over one playback pass as a future enhancement, with clear start/end behavior. Verify both modes and cancellation/undo.
+- Distinguish the selected waveform range from the sequential clips of a combined sound card and from simultaneous overdub layers. Prefer concrete labels such as “Zoom to selection”, “Drag audio”, “3 clips”, “Record from”, and “Undo last layer” where they accurately describe the action. These are provisional UI labels, not persisted-schema changes.
+- Keep the main controls understandable at a glance. Use concise contextual help, accessible tooltips or focusable explanations, and feedback at the point of interaction; do not add permanent instructional clutter. A user should not need to guess why an action is unavailable or whether a recording has started.
+- Check the interface by attempting realistic tasks without reading documentation: select and play part of a waveform, combine clips sequentially, add an overdub layer from another card, undo it, and export audio. Confirm that the controls and outcomes are recognizable with minimal explanation. Automated state/behavior checks complement rather than replace normal-use feedback.
 
 ## 4. Audio Sources and Sampler Foundation
 
@@ -456,7 +465,8 @@ The intended first MIDI milestone is live playing from a connected keyboard, not
 ### Stage 8 — Production, portability, and recovery
 
 - **Implemented in candidate 0.3.0:** portable workspace save/open through self-contained `.soundthing` project archives.
-- Add recording and audio export.
+- Add recording and audio export. Preserve editable `.soundthing` project saving separately from rendered audio export in WAV, MP3 and FLAC. Support exporting an individual card, selected cards and the full mix; define and verify the render duration, routing/effects, and format-specific settings. Evaluate available browser-compatible encoders before choosing dependencies.
+- Default saved project and audio filenames to a readable local-date suffix in DD MMM YYYY with lowercase month abbreviations (for example, `soundthing 10 nov 2026.soundthing` or `piano 10 nov 2026.wav`). Keep filenames editable where possible and avoid silent overwrites.
 - Improve backup/recovery and source cleanup as project size and storage needs grow.
 - Evaluate desktop packaging with Tauri when browser limitations or desktop-specific capabilities justify it.
 
