@@ -40,10 +40,14 @@ type Region = { sampleStart: number; sampleEnd: number };
 type View = { start: number; length: number };
 type DragState = {
   kind: "select" | "start" | "end";
+  pointer: number;
+  clientX: number;
   anchor: number;
   sampleStart: number;
   sampleEnd: number;
 };
+
+const sourceEdgeSnapPixels = 3;
 
 type SamplerWaveformProps = {
   audio?: AudioBuffer;
@@ -92,7 +96,6 @@ export default function SamplerWaveform({
 }: SamplerWaveformProps) {
   const [draft, setDraft] = useState<Region | null>(null);
   const drag = useRef<DragState | null>(null);
-  const draftRef = useRef<Region | null>(null);
   const waveformRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const playheadRef = useRef<HTMLDivElement>(null);
@@ -107,7 +110,8 @@ export default function SamplerWaveform({
   const minView = Math.min(duration, audio ? 24 / audio.sampleRate : duration);
   const viewLength = Math.max(minView, Math.min(duration, view?.length ?? duration));
   const viewStart = Math.max(0, Math.min(duration - viewLength, view?.start ?? 0));
-  const viewEnd = viewStart + viewLength;
+  const atSourceEnd = viewStart === duration - viewLength;
+  const viewEnd = atSourceEnd ? duration : viewStart + viewLength;
   const zoomed = viewLength < duration;
 
   const changeZoom = useCallback((factor: number, anchor = 0.5) => {
@@ -196,12 +200,26 @@ export default function SamplerWaveform({
     };
   }, [duration, playing, paused, readPlayhead, sampleStart, sampleEnd, viewEnd, viewLength, viewStart]);
 
-  function positionAt(clientX: number): number {
+  function positionAt(clientX: number, snapSourceEdges = false): number {
     const bounds = waveformRef.current?.getBoundingClientRect();
-    if (!bounds || duration <= 0) return 0;
-    const ratio = Math.min(1, Math.max(0, (clientX - bounds.left) / bounds.width));
+    if (!bounds?.width || duration <= 0) return 0;
+    const offset = clientX - bounds.left;
+    const snap = snapSourceEdges ? Math.min(sourceEdgeSnapPixels, bounds.width / 4) : 0;
+    if (viewStart === 0 && offset <= snap) return 0;
+    if (atSourceEnd && bounds.width - offset <= snap) return duration;
+    const ratio = Math.min(1, Math.max(0, offset / bounds.width));
     const seconds = viewStart + ratio * viewLength;
     return audio ? Math.min(duration, Math.round(seconds * audio.sampleRate) / audio.sampleRate) : seconds;
+  }
+
+  function dragRegionAt(current: DragState, clientX: number): Region {
+    const point = positionAt(clientX, true);
+    const { kind, anchor, sampleStart, sampleEnd } = current;
+    if (kind === "start") return { sampleStart: Math.min(point, sampleEnd - minimum), sampleEnd };
+    if (kind === "end") return { sampleStart, sampleEnd: Math.max(point, Math.min(sampleStart + minimum, duration)) };
+    const start = Math.min(anchor, point);
+    const end = Math.min(duration, Math.max(anchor, point, start + minimum));
+    return { sampleStart: Math.min(start, Math.max(0, end - minimum)), sampleEnd: end };
   }
 
   function handlePointerDown(event: PointerEvent<HTMLDivElement>) {
@@ -216,7 +234,7 @@ export default function SamplerWaveform({
       setPanning(true);
       return;
     }
-    if (panDrag.current) return;
+    if (panDrag.current || drag.current) return;
     if (event.button !== 0 || duration <= 0) return;
     if ((event.target as Element).closest(".waveform-region-grip") || readOnly) return;
     if (slices) {
@@ -236,18 +254,12 @@ export default function SamplerWaveform({
       : target?.dataset.edge === "end"
         ? "end"
         : "select";
-    const point = positionAt(event.clientX);
-    drag.current = {
-      kind,
-      anchor: point,
-      sampleStart: kind === "select" ? point : sampleStart,
-      sampleEnd: kind === "select" ? Math.min(duration, point + minimum) : sampleEnd,
+    const current: DragState = {
+      kind, pointer: event.pointerId, clientX: event.clientX,
+      anchor: positionAt(event.clientX, true), sampleStart, sampleEnd,
     };
-    if (kind === "select") {
-      const initial = { sampleStart: point, sampleEnd: Math.min(duration, point + minimum) };
-      draftRef.current = initial;
-      setDraft(initial);
-    }
+    drag.current = current;
+    if (kind === "select") setDraft(dragRegionAt(current, event.clientX));
     waveformRef.current?.setPointerCapture(event.pointerId);
     event.preventDefault();
   }
@@ -267,25 +279,7 @@ export default function SamplerWaveform({
       return;
     }
     const current = drag.current;
-    if (!current) return;
-    const point = positionAt(event.clientX);
-    let next: Region;
-    if (current.kind === "select") {
-      next = {
-        sampleStart: Math.min(current.anchor, point),
-        sampleEnd: Math.max(current.anchor, point),
-      };
-      if (next.sampleEnd - next.sampleStart < minimum) {
-        next.sampleEnd = Math.min(duration, next.sampleStart + minimum);
-        if (next.sampleEnd - next.sampleStart < minimum) next.sampleStart = Math.max(0, next.sampleEnd - minimum);
-      }
-    } else if (current.kind === "start") {
-      next = { sampleStart: Math.min(point, sampleEnd - minimum), sampleEnd };
-    } else {
-      next = { sampleStart, sampleEnd: Math.max(point, sampleStart + minimum) };
-    }
-    draftRef.current = next;
-    setDraft(next);
+    if (current?.pointer === event.pointerId) setDraft(dragRegionAt(current, event.clientX));
   }
 
   function finishPointer(event: PointerEvent<HTMLDivElement>) {
@@ -301,13 +295,10 @@ export default function SamplerWaveform({
       if (moved) slices?.onMove(index, time);
       return;
     }
-    if (!drag.current) return;
-    const finalRegion = draftRef.current ?? draft ?? region;
-    const safeStart = Math.max(0, Math.min(finalRegion.sampleStart, duration - minimum));
-    const safeEnd = Math.max(safeStart + minimum, Math.min(finalRegion.sampleEnd, duration));
-    onRegionChange({ sampleStart: safeStart, sampleEnd: safeEnd });
+    const current = drag.current;
+    if (current?.pointer !== event.pointerId) return;
+    if (current.kind === "select" || current.clientX !== event.clientX) onRegionChange(dragRegionAt(current, event.clientX));
     drag.current = null;
-    draftRef.current = null;
     setDraft(null);
     if (waveformRef.current?.hasPointerCapture(event.pointerId)) {
       waveformRef.current.releasePointerCapture(event.pointerId);
@@ -320,7 +311,6 @@ export default function SamplerWaveform({
     sliceDrag.current = null;
     setSliceDraft(null);
     drag.current = null;
-    draftRef.current = null;
     setDraft(null);
   }
 

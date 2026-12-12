@@ -1,9 +1,9 @@
 ---
 name: Soundthing Maintenance
 type: maintenance
-version: 0.2.29
+version: 0.2.35
 status: current
-project_version: 0.29.0
+project_version: 0.34.0
 design_document: ../Design-v0.1.0.md
 build_specification: ../build-spec.md
 workflow: https://github.com/KRMRGold/Meta-Modules/blob/main/workflows/Development-State-Machine-Workflow.md
@@ -27,11 +27,11 @@ The code and user-confirmed decisions establish what currently exists and what t
 | Repository branch | `main` |
 | Development base commit | `d08490f` |
 | Maintenance audit commit | `d09837d8c8077cb12c1ce4a6a7bf6956f546553b` |
-| App/package candidate | `0.29.0` |
+| App/package candidate | `0.34.0` |
 | Last accepted baseline | `0.3.0` |
 | Sampler candidate | `0.5.2` — automated M2 checks passed locally. Listening, normal use and exact hosted CI remain open. |
 | Canvas candidate | `0.6.1` — automated checks passed locally. Physical-mouse feel and exact hosted CI remain open. |
-| Project archive format | `soundthing-project` version `1` for samplers, `2` for instruments, `3` for tempo data, `4` for basic racks, `5` for blank cards, region lists or expanded rack data, `6` for filter cards and routing, `7` for overdub history, `8` for loop MIDI mappings and saved overdub inputs, `9` for blank-card recording settings and MIDI Record, `10` for sample fades, `11` for instrument fades, Gate, per-pad sound settings, or a moved first slice, `12` for instrument pitch, rack defaults and six full banks |
+| Project archive format | `soundthing-project` version `1` for samplers, `2` for instruments, `3` for tempo data, `4` for basic racks, `5` for blank cards, region lists or expanded rack data, `6` for filter cards and routing, `7` for overdub history, `8` for loop MIDI mappings and saved overdub inputs, `9` for blank-card recording settings and MIDI Record, `10` for sample fades, `11` for instrument fades, Gate, per-pad sound settings, or a moved first slice, `12` for instrument pitch, rack defaults and six full banks, `13` for nonzero beat offsets, and `14` for loop sync links |
 | Current automated checks | TypeScript, Vitest, Vite production build and Playwright |
 | Behavioral test evidence | See [the latest test record](TEST_RECORD.md) |
 | CI for 0.5.1 | PASS — [Build run 47268944211](https://github.com/KRMRGold/soundThing/actions/runs/47268944211), exact commit `d08490f` |
@@ -150,6 +150,11 @@ No additional runtime or test framework should be introduced without a concrete 
 ### Master tempo and sync
 
 - The toolbar sets project master BPM. The sample card's Tempo controls set original BPM (manual or Tap), Repitch, and start Now, Beat or Bar. Sample playback in Loop mode follows the master only with Repitch selected. The card shows original and effective BPM separately.
+- A loop card can calculate Original BPM from the selected source duration and a whole count of beats or 4/4 bars. The button previews the calculated BPM and applies it through the normal Original BPM edit, which supports Undo and existing project storage.
+- An independent loop with an Original BPM shows a playback BPM knob and number field on its card. Both edit the existing playback rate. Running speed changes crossfade briefly at the current loop position and reuse prepared loop audio. The original BPM and the playback rate save in the existing project format.
+- Beat Offset shifts an independent or master-synced loop by up to half a beat either way. Ctrl-drag gives 0.001-beat steps. The user offset saves separately from the captured master phase. Running loops crossfade to their new position at the same rate, and Undo restores the prior offset while playback continues.
+- Align Beats samples both playing loops at a shared audio time. It uses each trim start as a beat anchor and writes the target's new Beat Offset through the existing crossfade and Undo path. Both loops retain their BPM, and the project saves the offset without a reference link.
+- Link Sync stores a reference card ID in the follower's tempo settings. Each card belongs to one pair. The reference can run independently or follow the master. The follower uses its ordinary loop player and crossfades to the reference's tempo and phase after timing changes. A stopped reference leaves the follower at its last rate and the link resumes when both cards play. Deleting the reference, leaving Loop mode, or moving outside the follower's available rate range releases the pair. Linked playback uses the trim starts as beat anchors and works across repeats for loops trimmed to whole beats.
 - A shared 4/4 phase begins with the first synchronized loop. Later loops enter at the appropriate source offset. A tempo change preserves the grid phase, updates running rates in place and retimes queued starts. Resume rejoins the current grid. Trim regions to an exact whole number of beats for repeating beat alignment.
 - The [benchmark and licensing record](decisions.md#m7-tempo-sync-and-stretching) covers pitch-preserving options for a later mode.
 

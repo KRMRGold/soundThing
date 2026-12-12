@@ -74,9 +74,9 @@ test("round-trips instrument settings in version 2 with shared sampler audio", a
   delete manifest.soundThings[1].instrument.attack;
   contents["manifest.json"] = strToU8(JSON.stringify(manifest));
   await expect(readProjectFile(new File([zipSync(contents)], "incomplete.soundthing"))).rejects.toThrow("invalid instrument settings");
-  manifest.version = 13;
+  manifest.version = 999;
   contents["manifest.json"] = strToU8(JSON.stringify(manifest));
-  await expect(readProjectFile(new File([zipSync(contents)], "unsupported.soundthing"))).rejects.toThrow("unsupported format version (13)");
+  await expect(readProjectFile(new File([zipSync(contents)], "unsupported.soundthing"))).rejects.toThrow("unsupported format version (999)");
 });
 
 test("round-trips complete banks, rack defaults, explicit Trigger and instrument pitch in format 12", async () => {
@@ -141,6 +141,35 @@ test("round-trips master and original tempo plus sync behavior in format 3", asy
   manifest.masterBpm = 0;
   contents["manifest.json"] = strToU8(JSON.stringify(manifest));
   await expect(readProjectFile(new File([zipSync(contents)], "bad-tempo.soundthing"))).rejects.toThrow("invalid master tempo");
+});
+
+test("round-trips a beat offset separately from a loop's captured phase", async () => {
+  const loop = { ...thing, loop: true,
+    tempo: { originalBpm: 120, sync: "repitch" as const, quantize: "bar" as const, phaseBeat: 2, offsetBeats: -0.375 } };
+  const archive = await createProjectFile([loop], [source], 90);
+  const contents = unzipSync(new Uint8Array(await archive.arrayBuffer()));
+  const manifest = JSON.parse(strFromU8(contents["manifest.json"]));
+  expect(manifest.version).toBe(13);
+  expect(await readProjectFile(new File([archive], "beat-offset.soundthing"))).toMatchObject({ masterBpm: 90, soundThings: [loop] });
+  manifest.soundThings[0].tempo.offsetBeats = 0.75;
+  contents["manifest.json"] = strToU8(JSON.stringify(manifest));
+  await expect(readProjectFile(new File([zipSync(contents)], "bad-offset.soundthing"))).rejects.toThrow("invalid tempo settings");
+});
+
+test("round-trips independent tempo pairs and rejects invalid links", async () => {
+  const reference = { ...thing, id: "reference", loop: true, tempo: { originalBpm: 120, sync: "repitch" as const, quantize: "bar" as const } };
+  const follower = { ...thing, id: "follower", loop: true, tempo: { originalBpm: 100, sync: "off" as const, quantize: "none" as const,
+    linkReferenceId: reference.id } };
+  const archive = await createProjectFile([reference, follower], [source]);
+  const file = new File([archive], "linked.soundthing");
+  expect((await readProjectFile(file)).soundThings).toMatchObject([reference, follower]);
+  const contents = unzipSync(new Uint8Array(await archive.arrayBuffer()));
+  const manifest = JSON.parse(strFromU8(contents["manifest.json"]));
+  expect(manifest.version).toBe(14);
+  manifest.soundThings[1].tempo.linkReferenceId = follower.id;
+  contents["manifest.json"] = strToU8(JSON.stringify(manifest));
+  await expect(readProjectFile(new File([zipSync(contents)], "invalid-link.soundthing"))).rejects.toThrow("invalid loop sync link");
+  await expect(createProjectFile([reference, follower, { ...follower, id: "extra" }], [source])).rejects.toThrow("invalid loop sync link");
 });
 
 test("round-trips a rack, instrument and sample with one shared source in format 4", async () => {

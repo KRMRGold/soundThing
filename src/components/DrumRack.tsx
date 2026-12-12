@@ -60,6 +60,7 @@ export default function DrumRack({ id, rack, audio, waveform, duration, start, e
   const currentPage = Math.min(lastPage, page);
   const offset = currentPage * padsPerPage;
   const rackMode = rack.triggerMode ?? "trigger";
+  const canAddSlice = rack.pads.length < maxDrumPads;
 
   function changeBank(bank: number) {
     const first = bank * padsPerPage;
@@ -68,9 +69,13 @@ export default function DrumRack({ id, rack, audio, waveform, duration, start, e
   }
 
   function select(slot: number) {
-    setShowSlices(false);
     setSelected(slot);
     onPage(Math.floor(slot / padsPerPage));
+  }
+
+  function selectPad(slot: number) {
+    setShowSlices(false);
+    select(slot);
   }
 
   function resizeBanks(banks: number) {
@@ -91,7 +96,7 @@ export default function DrumRack({ id, rack, audio, waveform, duration, start, e
   }
 
   function insert(time: number) {
-    if (rack.pads.length >= count || time < 0 || time > end - minimumSlice
+    if (!canAddSlice || time < 0 || time > end - minimumSlice
       || rack.pads.some((entry) => Math.abs(entry.start - time) < minimumSlice)) return;
     const next = normalizeDrumRack({ ...rack, pads: [...rack.pads, makePad(time)] }, start, end);
     const inserted = next.pads.findIndex((entry) => entry.start === time);
@@ -124,7 +129,7 @@ export default function DrumRack({ id, rack, audio, waveform, duration, start, e
         activeSlices={playingSlices}
         viewSwitch={previewAudio && showSlices ? { label: `Pad ${previewIndex + 1}`, onClick: () => setShowSlices(false) } : undefined}
         slices={{ starts: rack.pads.map((entry) => entry.start), end, active: slice && !sample ? index : -1,
-          onInsert: rack.pads.length < count ? insert : undefined, onSelect: select, onMove: move, clamp }} />
+          onInsert: canAddSlice ? insert : undefined, onSelect: select, onMove: move, clamp }} />
       </div>
       {preview && previewAudio && <div hidden={!previewVisible}>
         <SamplerWaveform key={`${previewIndex}:${preview.sourceId}`} audio={previewAudio} duration={previewAudio.duration} waveform={noPeaks}
@@ -197,12 +202,12 @@ export default function DrumRack({ id, rack, audio, waveform, duration, start, e
             onDragOver={(event) => { if (carriesAudio(event.dataTransfer)) { event.preventDefault(); event.stopPropagation(); event.dataTransfer.dropEffect = "copy"; } }}
             onDrop={(event) => {
               if (!carriesAudio(event.dataTransfer)) return;
-              event.preventDefault(); event.stopPropagation(); setDropTarget(undefined); select(padIndex); onDropSample(padIndex, event.dataTransfer);
+              event.preventDefault(); event.stopPropagation(); setDropTarget(undefined); selectPad(padIndex); onDropSample(padIndex, event.dataTransfer);
             }}
             onPointerDown={(event) => {
               if (event.button !== 0 || !gate) return;
               event.currentTarget.setPointerCapture(event.pointerId);
-              select(padIndex);
+              selectPad(padIndex);
               const pointer = event.pointerId;
               const press: { release?: () => void } = {};
               pointerNotes.current.set(pointer, press);
@@ -213,7 +218,7 @@ export default function DrumRack({ id, rack, audio, waveform, duration, start, e
             }} onPointerUp={(event) => releasePad(event.pointerId)}
             onLostPointerCapture={(event) => releasePad(event.pointerId)}
             onClick={(event) => {
-              select(padIndex);
+              selectPad(padIndex);
               if (filled && (!gate || event.detail === 0)) void onPlay(padIndex).then((release) => {
                 if (release) window.setTimeout(release, 150);
               });
@@ -259,13 +264,13 @@ export default function DrumRack({ id, rack, audio, waveform, duration, start, e
             {Array.from({ length: maxDrumPads }, (_, i) => <option key={i}>{i + 1}</option>)}
           </select></label>}
           {rack.mode === "manual" ? <button type="button" className="card-action" title="Double-click the waveform or split the selected slice"
-            disabled={rack.pads.length >= count || !slice || sliceEnd - slice.start < 2 * minimumSlice}
+            disabled={!canAddSlice || !slice || sliceEnd - slice.start < 2 * minimumSlice}
             onClick={() => { if (slice) insert((slice.start + sliceEnd) / 2); }}>Split pad</button>
             : <button type="button" className="card-action" disabled={rack.mode === "transient" && !audio}
               onClick={() => { onChange(sliceRack(rack, start, end, audio)); setSelected(0); }}>Slice</button>}
         </div>
         <div className="drum-options">
-          <label>Pad <select aria-label="Edit pad" value={index} onChange={(event) => select(Number(event.target.value))}>
+          <label>Pad <select aria-label="Edit pad" value={index} onChange={(event) => selectPad(Number(event.target.value))}>
             {Array.from({ length: count }, (_, padIndex) => <option value={padIndex} key={padIndex}>{padIndex + 1}</option>)}
           </select></label>
           {!sample && slice && <label>Start (s) <input type="number" aria-label="Pad start" step={0.001}

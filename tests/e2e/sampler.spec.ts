@@ -218,6 +218,47 @@ test("waveform drags and keyboard controls keep the sample inside its source", a
   await expect(end).toHaveAttribute("aria-valuetext", "2.99 seconds");
 });
 
+test("selects exact source endpoints from inside the waveform edges", async ({ page }) => {
+  const wav = makeToneWav({ segments: [{ freq: 440, seconds: 3.137 }] });
+  const sample = await importSampler(page, wav);
+  const start = regionControl(sample, "Start");
+  const end = regionControl(sample, "End");
+  const duration = await end.getAttribute("max");
+  const waveform = sample.getByRole("group", { name: /sample playback region/i });
+  const bounds = (await waveform.boundingBox())!;
+  const y = bounds.y + bounds.height / 2;
+  const left = Math.ceil(bounds.x + 1);
+  const right = Math.floor(bounds.x + bounds.width - 1);
+
+  await page.mouse.move(bounds.x + bounds.width / 2, y);
+  await page.mouse.down();
+  await page.mouse.move(left, y, { steps: 6 });
+  await page.mouse.up();
+  await expect(start).toHaveAttribute("value", "0");
+
+  await dragRegion(page, sample, 0.35, 0.65);
+  await page.mouse.move(left, y);
+  await page.mouse.down();
+  await page.mouse.move(right, y, { steps: 6 });
+  await page.mouse.up();
+  await expect(start).toHaveAttribute("value", "0");
+  await expect(end).toHaveValue(duration!);
+  await end.press("ArrowLeft");
+  expect(Number(await end.inputValue())).toBeCloseTo(Number(duration) - 0.01, 5);
+  await end.press("End");
+  await expect(end).toHaveValue(duration!);
+
+  await sample.getByRole("button", { name: "Create instrument" }).click();
+  await page.getByRole("button", { name: /fit view/i }).click();
+  const instrument = page.getByRole("article", { name: "Instrument sampler-tones.wav" });
+  await instrument.getByRole("button", { name: "Zoom waveform in" }).click();
+  await instrument.getByRole("slider", { name: "Pan waveform" }).press("End");
+  const detail = (await instrument.getByRole("group", { name: /sample playback region/i }).boundingBox())!;
+  await dragRegion(page, instrument, 0.45, (Math.floor(detail.x + detail.width - 1) - detail.x) / detail.width);
+  expect(Number(await regionControl(instrument, "Start").getAttribute("value"))).toBeGreaterThan(Number(duration) / 2);
+  await expect(regionControl(instrument, "End")).toHaveAttribute("value", duration!);
+});
+
 for (const mode of ["one-shot", "loop", "repitch"]) {
   test(`dragging both sample edges keeps ${mode} playback running`, async ({ page }) => {
     const wav = makeToneWav({ segments: [440, 880, 1320].map((freq) => ({ freq, seconds: 4 })) });

@@ -20,6 +20,35 @@ async function addRack(page: Page, wav = makeToneWav({ segments: [440, 880].map(
   return rack;
 }
 
+test("double-click adds a slice when the current bank is full", async ({ page }) => {
+  const rack = await addRack(page);
+  await rack.getByRole("combobox", { name: "Regions" }).selectOption("16");
+  await rack.getByRole("button", { name: "Slice", exact: true }).click();
+  const wave = rack.getByRole("group", { name: "Drum slices" });
+  await expect(wave.locator(".slice-marker")).toHaveCount(16);
+  const bounds = (await wave.boundingBox())!;
+  await wave.dblclick({ position: { x: bounds.width / 32, y: bounds.height * 0.7 } });
+  await expect(wave.locator(".slice-marker")).toHaveCount(17);
+  await expect(wave.getByRole("button", { name: "Slice 2 marker" })).toHaveAttribute("aria-pressed", "true");
+  await expect(rack.getByRole("combobox", { name: "Banks" })).toHaveValue("2");
+
+  await wave.dblclick({ position: { x: bounds.width * 15 / 32, y: bounds.height * 0.85 } });
+  await expect(wave.locator(".slice-marker")).toHaveCount(18);
+});
+
+test("double-click adds a slice after switching from a loaded pad to Slices", async ({ page }) => {
+  const rack = await addRack(page);
+  await rack.getByText("Pad 1 sound", { exact: true }).press("Enter");
+  await rack.getByRole("button", { name: "Reverse pad", exact: true }).press("Enter");
+  await expect(rack.getByRole("group", { name: "Pad sample region" })).toBeVisible();
+  await rack.getByRole("button", { name: "Slices", exact: true }).click();
+  const wave = rack.getByRole("group", { name: "Drum slices" });
+  const bounds = (await wave.boundingBox())!;
+  await wave.dblclick({ position: { x: bounds.width * 0.25, y: bounds.height * 0.6 } });
+  await expect(wave.locator(".slice-marker")).toHaveCount(3);
+  await expect(wave.getByRole("button", { name: "Slice 2 marker" })).toHaveAttribute("aria-pressed", "true");
+});
+
 test("reverses one slice as a pad without changing its neighbors", async ({ page }) => {
   const wav = makeToneWav({ segments: [440, 880, 660, 660].map((freq) => ({ freq, seconds: 1 })) });
   const rack = await addRack(page, wav);

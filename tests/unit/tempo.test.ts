@@ -1,5 +1,26 @@
 import { expect, test } from "vitest";
-import { beatOffset, TempoClock } from "../../src/audio/tempo";
+import { alignBeatOffset, beatOffset, bpmFromLoopLength, playbackBpmsMatch, TempoClock } from "../../src/audio/tempo";
+
+test("derives source BPM from whole beats or 4/4 bars", () => {
+  expect(bpmFromLoopLength(2.4, 4, "beats")).toBe(100);
+  expect(bpmFromLoopLength(2.4, 1, "bars")).toBe(100);
+  expect(bpmFromLoopLength(1.3, 3, "beats")).toBeCloseTo(180 / 1.3, 8);
+  expect(bpmFromLoopLength(0.6, 4, "beats")).toBe(400);
+  expect(bpmFromLoopLength(12, 1, "bars")).toBe(20);
+  expect(bpmFromLoopLength(0, 4, "beats")).toBeUndefined();
+  expect(bpmFromLoopLength(2.4, 1.5, "beats")).toBeUndefined();
+  expect(bpmFromLoopLength(2.4, 0, "bars")).toBeUndefined();
+  expect(bpmFromLoopLength(2.4, 5, "bars")).toBeUndefined();
+});
+
+test("beat alignment wraps the saved offset and leaves an already aligned beat alone", () => {
+  expect(alignBeatOffset(0, 4.3, 3.1)).toBe(0.2);
+  expect(alignBeatOffset(0.4, 4.3, 3.1)).toBe(-0.4);
+  expect(alignBeatOffset(-0.4, 7.9, 2.2)).toBe(0.3);
+  expect(alignBeatOffset(0.5, 4.125, 2.125)).toBe(0.5);
+  expect(playbackBpmsMatch(120, 119.999999)).toBe(true);
+  expect(playbackBpmsMatch(120, 119.99)).toBe(false);
+});
 
 test("quantizes against a shared grid and computes the source offset on the joined beat", () => {
   const clock = new TempoClock(90);

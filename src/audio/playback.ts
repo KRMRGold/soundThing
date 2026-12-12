@@ -1,5 +1,8 @@
 export type SampleFades = { fadeIn?: number; fadeOut?: number };
 
+export const minPlaybackRate = 0.05;
+export const maxPlaybackRate = 4;
+
 export type PlaybackSettings = SampleFades & {
   playbackRate: number;
   volumeDb: number;

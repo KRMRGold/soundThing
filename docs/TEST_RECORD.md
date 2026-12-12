@@ -1,5 +1,37 @@
 # Soundthing test record
 
+## Original BPM from region length candidate 0.34.0
+
+Built locally from `main` at `666ce03`. The focused Chrome check calculated 100 BPM from four beats in a trimmed 2.4-second region, verified the equivalent bar entry, rejected a count outside the supported BPM range, and checked that an edit to the selection updates the preview before the BPM is applied. Undo restored the prior Original BPM. The unit tests cover exact BPM limits, fractional results, and invalid counts or duration.
+
+## Link Sync candidate 0.33.0
+
+Built locally from `main` at `666ce03`. The production build and 42 unit tests passed. Chrome measured a follower matching changes to its reference's playback tempo and phase, holding tempo during a pause, and realigning on resume. It verified portable reopen of a saved link, a master-synced reference, and live playback at the last tempo after unlink or reference deletion.
+
+At desktop and 390-pixel widths, the production preview linked a 100 BPM follower to a 120 BPM reference, followed a change to 110 BPM, and kept the follower playing at 110 BPM after unlinking.
+
+## Align Beats candidate 0.32.0
+
+Built locally from `main` at `666ce03`. The production build and 41 unit tests passed. Seven focused Chrome checks covered playback BPM, beat offsets, and alignment. The alignment check used a master-synced reference and a free-running target. It measured their phases before and after alignment and Undo, confirmed that both kept playing at the same BPM, and verified that a later adjustment to the reference left the target unchanged.
+
+## Beat Offset candidate 0.31.0
+
+Built locally from `main` at `666ce03`. The production build and 40 unit tests passed. Six focused Chrome checks covered playback tempo and beat offset. The new checks measured the expected phase shift on one running loop while another stayed at its own timing, verified Ctrl-drag at one tenth the normal movement, and covered reset, playing Undo, paused adjustment, and portable reopen. Master-synced playback kept its expected pitch while shifting position.
+
+The production preview showed the same Ctrl-drag adjustment and unchanged BPM at desktop and 390-pixel widths. Projects with a nonzero offset use format 13 and preserve the captured phase separately.
+
+## Per-card playback BPM candidate 0.30.0
+
+Built locally from `main` at `666ce03`. The production build and 39 unit tests passed. Chrome checked that setting a running bass loop to 120.25 BPM kept its position, left the drum loop at its own speed, and preserved the setting through Undo and portable reopen. An audio capture measured the expected pitch before and after a live speed change and found no gap longer than 5 ms around the transition.
+
+The production preview verified exact BPM entry, dragging the BPM knob, and continued playback at desktop and 390-pixel viewport widths. Master-synced loops continue to use the project tempo.
+
+## Waveform selection and slicing candidate 0.29.1
+
+Reproduced three failures in Windows Chrome on local `main` at `666ce03`. A selection ending a pixel inside the waveform stopped short of the source start. Double-click slicing failed with 16 filled slots and after switching from a loaded pad's waveform to Slices.
+
+The production build, 39 unit tests, and eight focused Chrome checks passed. The checks verified exact source boundaries, including a fractional duration and a zoomed instrument waveform. They also covered opening a second bank on insertion, keeping the slice view open after editing a loaded pad, and keeping One-Shot, Loop, and tempo-synced playback running during trim drags.
+
 ## Playable piano and waveform controls candidate 0.29.0
 
 The production build and 39 unit tests passed. Focused Chrome checks covered rack waveform highlights from pad clicks, computer keys, and simulated MIDI while a different slice was selected. They verified that Full restored the entire source during playback and kept both trim boundaries. The on-card piano played its own instrument while another card was armed, and releasing the pointer outside the key stopped the held note.

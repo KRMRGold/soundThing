@@ -1,6 +1,6 @@
 import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
 import { instrumentRanges, maxTransposeSemitones } from "../audio/instrumentSettings";
-import { defaultBpm, isBpm } from "../audio/tempo";
+import { defaultBpm, isBeatOffset, isBpm } from "../audio/tempo";
 import { hasPadVoiceSettings, isPadSample, legacyMaxDrumPads, maxDrumPads, padsPerPage, rackPadCount, validPadVoiceSettings } from "../audio/drumRack";
 import { validSampleFades } from "../audio/playback";
 import { referencedSourceIds } from "./sourceReferences";
@@ -28,6 +28,8 @@ const MIDI_RECORD_VERSION = 9;
 const SAMPLE_FADES_VERSION = 10;
 const NOTE_VOICE_VERSION = 11;
 const RACK_DEFAULTS_VERSION = 12;
+const BEAT_OFFSET_VERSION = 13;
+const LINK_SYNC_VERSION = 14;
 const MANIFEST_PATH = "manifest.json";
 
 type ProjectAudioSource = Omit<AudioSourceRecord, "blob" | "contentHash"> & {
@@ -38,7 +40,7 @@ type ProjectManifest = {
   format: typeof PROJECT_FORMAT;
   version: typeof SAMPLER_VERSION | typeof INSTRUMENT_VERSION | typeof TEMPO_VERSION | typeof RACK_VERSION
     | typeof SOURCE_SLOTS_VERSION | typeof ROUTING_VERSION | typeof OVERDUB_VERSION | typeof LOOP_MIDI_VERSION | typeof MIDI_RECORD_VERSION
-    | typeof SAMPLE_FADES_VERSION | typeof NOTE_VOICE_VERSION | typeof RACK_DEFAULTS_VERSION;
+    | typeof SAMPLE_FADES_VERSION | typeof NOTE_VOICE_VERSION | typeof RACK_DEFAULTS_VERSION | typeof BEAT_OFFSET_VERSION | typeof LINK_SYNC_VERSION;
   createdAt: string;
   soundThings: StoredSoundThing[];
   audioSources: ProjectAudioSource[];
@@ -127,7 +129,10 @@ function validateSoundThings(value: unknown, version: ProjectManifest["version"]
     if (tempo !== undefined && (!isRecord(tempo) || mode === "instrument" || mode === "drumRack" || !isBpm(tempo.originalBpm)
       || (tempo.sync !== "off" && tempo.sync !== "repitch")
       || (tempo.quantize !== "none" && tempo.quantize !== "beat" && tempo.quantize !== "bar")
-      || (tempo.phaseBeat !== undefined && !Number.isFinite(tempo.phaseBeat)))) {
+      || (tempo.phaseBeat !== undefined && !Number.isFinite(tempo.phaseBeat))
+      || (tempo.offsetBeats !== undefined && (version < BEAT_OFFSET_VERSION || !isBeatOffset(tempo.offsetBeats)))
+      || (tempo.linkReferenceId !== undefined && (version < LINK_SYNC_VERSION || !sample || !item.loop || tempo.sync !== "off"
+        || typeof tempo.linkReferenceId !== "string" || !tempo.linkReferenceId)))) {
       throw new Error(`Sound thing ${index + 1} has invalid tempo settings.`);
     }
     if (mode === "drumRack" && (!isRecord(rack)
@@ -171,6 +176,24 @@ function validateRoutingForCards(value: unknown, cards: StoredSoundThing[]) {
   return validateRouting(value, new Set(cards.filter((card) => card.sourceId).map((card) => card.id)), new Set(cards.map((card) => card.id)));
 }
 
+function validateLoopLinks(cards: StoredSoundThing[]) {
+  const links = cards.filter((card) => card.tempo?.linkReferenceId);
+  if (!links.length) return;
+  const loops = new Map(cards.filter((card) => card.sourceId && card.loop && card.tempo
+    && (card.mode === undefined || card.mode === "sample")).map((card) => [card.id, card]));
+  const paired = new Set<string>();
+  for (const follower of links) {
+    const referenceId = follower.tempo!.linkReferenceId!;
+    const reference = loops.get(referenceId);
+    if (!loops.has(follower.id) || follower.tempo?.sync !== "off" || !reference || reference.tempo?.linkReferenceId
+      || referenceId === follower.id || paired.has(referenceId) || paired.has(follower.id)) {
+      throw new Error("This project has an invalid loop sync link.");
+    }
+    paired.add(follower.id);
+    paired.add(referenceId);
+  }
+}
+
 export async function createProjectFile(
   soundThings: StoredSoundThing[],
   availableSources: AudioSourceRecord[],
@@ -204,6 +227,7 @@ export async function createProjectFile(
   }
 
   const normalized = soundThings.map(normalizeStoredSoundThing);
+  validateLoopLinks(normalized);
   const graph = routing && (routing.filters.length || routing.routes.length) ? validateRoutingForCards(routing, normalized) : undefined;
   const hasTempo = masterBpm !== defaultBpm || normalized.some((thing) => thing.tempo);
   const hasRack = normalized.some((thing) => thing.mode === "drumRack");
@@ -218,7 +242,9 @@ export async function createProjectFile(
   const hasRackDefaults = normalized.some(({ rack, instrument }) => instrument?.tune !== undefined || rack && (
     rack.triggerMode || rackPadCount(rack) > legacyMaxDrumPads || rack.regions > legacyMaxDrumPads
     || rack.pads.some((pad) => pad.gate === false) || Object.values(rack.samples ?? {}).some((pad) => pad.gate === false)));
-  const version = hasRackDefaults ? RACK_DEFAULTS_VERSION : hasNoteVoices ? NOTE_VOICE_VERSION : hasSampleFades ? SAMPLE_FADES_VERSION
+  const version = normalized.some((thing) => thing.tempo?.linkReferenceId) ? LINK_SYNC_VERSION
+    : normalized.some((thing) => thing.tempo?.offsetBeats) ? BEAT_OFFSET_VERSION
+    : hasRackDefaults ? RACK_DEFAULTS_VERSION : hasNoteVoices ? NOTE_VOICE_VERSION : hasSampleFades ? SAMPLE_FADES_VERSION
     : hasMidiRecord ? MIDI_RECORD_VERSION : hasLoopControls ? LOOP_MIDI_VERSION : hasOverdubs ? OVERDUB_VERSION : graph ? ROUTING_VERSION
     : hasSlots ? SOURCE_SLOTS_VERSION : hasRack ? RACK_VERSION : hasTempo ? TEMPO_VERSION
     : normalized.some((thing) => thing.mode === "instrument") ? INSTRUMENT_VERSION : SAMPLER_VERSION;
@@ -262,7 +288,8 @@ export async function readProjectFile(file: File): Promise<ImportedProject> {
   if (parsed.version !== SAMPLER_VERSION && parsed.version !== INSTRUMENT_VERSION && parsed.version !== TEMPO_VERSION && parsed.version !== RACK_VERSION
     && parsed.version !== SOURCE_SLOTS_VERSION && parsed.version !== ROUTING_VERSION && parsed.version !== OVERDUB_VERSION
     && parsed.version !== LOOP_MIDI_VERSION && parsed.version !== MIDI_RECORD_VERSION && parsed.version !== SAMPLE_FADES_VERSION
-    && parsed.version !== NOTE_VOICE_VERSION && parsed.version !== RACK_DEFAULTS_VERSION) {
+    && parsed.version !== NOTE_VOICE_VERSION && parsed.version !== RACK_DEFAULTS_VERSION && parsed.version !== BEAT_OFFSET_VERSION
+    && parsed.version !== LINK_SYNC_VERSION) {
     throw new Error(`This project uses an unsupported format version (${String(parsed.version)}).`);
   }
   if (parsed.version >= TEMPO_VERSION && !isBpm(parsed.masterBpm)) throw new Error("This project has an invalid master tempo.");
@@ -271,6 +298,7 @@ export async function readProjectFile(file: File): Promise<ImportedProject> {
   if (new Set(soundThings.map((thing) => thing.id)).size !== soundThings.length) {
     throw new Error("This project contains duplicate sound-thing IDs.");
   }
+  validateLoopLinks(soundThings);
   const bindings = soundThings.flatMap((thing) => Object.values(thing.midiBindings ?? {}).map(midiTriggerKey));
   if (new Set(bindings).size !== bindings.length) throw new Error("This project contains duplicate loop MIDI bindings.");
   const routing = parsed.version === ROUTING_VERSION || (parsed.version > ROUTING_VERSION && parsed.routing !== undefined)

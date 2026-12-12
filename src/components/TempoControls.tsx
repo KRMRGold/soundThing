@@ -1,30 +1,40 @@
 import { useEffect, useRef, useState } from "react";
-import { isBpm, maxBpm, minBpm, type Quantize, type SampleTempo } from "../audio/tempo";
+import { maxPlaybackRate, minPlaybackRate } from "../audio/playback";
+import { bpmFromLoopLength, maxBeatOffset, maxBpm, minBpm, playbackBpmsMatch, type LoopLengthUnit, type Quantize, type SampleTempo } from "../audio/tempo";
+import CardKnob from "./CardKnob";
 
-export function BpmInput({ label, value, onChange, optional = false, disabled = false }: {
+const formatBpm = (bpm: number) => Number(bpm.toFixed(2));
+
+export function BpmInput({ label, value, onChange, optional = false, disabled = false, min = minBpm, max = maxBpm }: {
   label: string;
   value?: number;
   onChange: (value: number | undefined) => void;
   optional?: boolean;
   disabled?: boolean;
+  min?: number;
+  max?: number;
 }) {
-  const [draft, setDraft] = useState(value?.toString() ?? "");
-  useEffect(() => { setDraft(value?.toString() ?? ""); }, [value]);
+  const text = value?.toString() ?? "";
+  const [draft, setDraft] = useState(text);
+  useEffect(() => { setDraft(text); }, [text]);
 
   return <input
     aria-label={label}
     type="number"
-    min={minBpm}
-    max={maxBpm}
+    min={min}
+    max={max}
     step="0.01"
     value={draft}
     disabled={disabled}
     onChange={(event) => setDraft(event.target.value)}
     onBlur={(event) => {
+      if (event.target.value === text) return;
       const next = event.target.valueAsNumber;
       if (event.target.value === "" && optional) onChange(undefined);
-      else if (isBpm(next)) onChange(next);
-      else setDraft(value?.toString() ?? "");
+      else if (Number.isFinite(next) && next >= min && next <= max) {
+        setDraft(next.toString());
+        onChange(next);
+      } else setDraft(text);
     }}
     onKeyDown={(event) => {
       if (event.key === "Enter") event.currentTarget.blur();
@@ -32,18 +42,118 @@ export function BpmInput({ label, value, onChange, optional = false, disabled = 
   />;
 }
 
-export default function TempoControls({ tempo, masterBpm, loop, rate, onChange }: {
+export function PlaybackTempoControl({ originalBpm, rate, onRateChange }: {
+  originalBpm: number;
+  rate: number;
+  onRateChange: (rate: number) => void;
+}) {
+  const bpmAtRate = (speed: number) => Number((originalBpm * speed).toPrecision(12));
+  const min = bpmAtRate(minPlaybackRate);
+  const max = bpmAtRate(maxPlaybackRate);
+  const bpm = bpmAtRate(rate);
+  const changeBpm = (next: number | undefined) => {
+    if (next !== undefined && next !== bpm) onRateChange(Math.max(minPlaybackRate, Math.min(maxPlaybackRate, next / originalBpm)));
+  };
+  return <div className="card-playback-tempo">
+    <CardKnob label="BPM" min={min} max={max} step={1} value={bpm} dragRange={originalBpm} exactValue commitOnRelease
+      display={(value) => `${value} BPM`} onChange={changeBpm}
+      renderValue={(value) => <BpmInput label="Playback BPM" min={min} max={max} value={value} onChange={changeBpm} />} />
+  </div>;
+}
+
+export function BeatOffsetControl({ value, onChange }: { value: number; onChange: (offset: number) => void }) {
+  return <div className="card-beat-offset">
+    <CardKnob label="Beat Offset" min={-maxBeatOffset} max={maxBeatOffset} step={0.01} fineStep={0.001} value={value}
+      display={(offset) => `${offset > 0 ? "+" : ""}${offset} beat`} exactValue commitOnRelease resetValue={0}
+      title="Drag up for later or down for earlier. Ctrl-drag to fine-tune. Double-click or press 0 to reset."
+      onChange={onChange} />
+  </div>;
+}
+
+export type BeatReference = { id: string; label: string; bpm: number };
+
+function RegionBpmControl({ seconds, onApply }: { seconds: number; onApply: (bpm: number) => void }) {
+  const [unit, setUnit] = useState<LoopLengthUnit>("beats");
+  const [counts, setCounts] = useState({ beats: "4", bars: "1" });
+  const count = Number(counts[unit]);
+  const bpm = bpmFromLoopLength(seconds, count, unit);
+  const validCount = Number.isSafeInteger(count) && count > 0;
+
+  return <div className="tempo-options">
+    <label>Region length
+      <input aria-label="Region length" type="number" min={1} step={1} value={counts[unit]}
+        onChange={(event) => { const value = event.target.value; setCounts((previous) => ({ ...previous, [unit]: value })); }} />
+    </label>
+    <select aria-label="Region length unit" value={unit} onChange={(event) => setUnit(event.target.value as LoopLengthUnit)}>
+      <option value="beats">Beats</option>
+      <option value="bars">Bars (4/4)</option>
+    </select>
+    <button type="button" className="card-action" disabled={bpm === undefined}
+      title="Set Original BPM from the selected audio and beat count"
+      onClick={() => { if (bpm !== undefined) onApply(bpm); }}>
+      {bpm === undefined ? "Set BPM" : `Set ${formatBpm(bpm)} BPM`}
+    </button>
+    {counts[unit] && bpm === undefined && <span className="tempo-help">
+      {validCount ? `Choose a count and region that give ${minBpm}–${maxBpm} BPM.` : "Enter a positive whole number."}
+    </span>}
+  </div>;
+}
+
+function AlignBeatsControl({ id, bpm, references, pairs, canFollow, onAlign, onLink }: {
+  id: string;
+  bpm: number;
+  references: readonly BeatReference[];
+  pairs: ReadonlySet<string>;
+  canFollow: boolean;
+  onAlign: (referenceId: string) => void;
+  onLink: (referenceId: string) => void;
+}) {
+  const [referenceId, setReferenceId] = useState("");
+  const options = references.filter((reference) => reference.id !== id);
+  if (!options.length) return null;
+  const reference = options.find((option) => option.id === referenceId)
+    ?? (!referenceId && options.length === 1 ? options[0] : undefined);
+  const matched = Boolean(reference && playbackBpmsMatch(bpm, reference.bpm));
+  const canLink = Boolean(reference && canFollow && !pairs.has(id) && !pairs.has(reference.id));
+
+  return <div className="tempo-options beat-alignment">
+    <label>Beat reference
+      <select aria-label="Beat reference" value={reference?.id ?? ""} onChange={(event) => setReferenceId(event.target.value)}>
+        <option value="" disabled>Choose a loop</option>
+        {options.map((option) => <option key={option.id} value={option.id}>
+          {option.label} · {Number(option.bpm.toFixed(2))} BPM
+        </option>)}
+      </select>
+    </label>
+    <button type="button" className="card-action" disabled={!matched}
+      onClick={() => { if (reference) onAlign(reference.id); }}>Align Beats</button>
+    {canFollow && <button type="button" className="card-action" disabled={!canLink}
+      title={reference && !canLink ? "Choose two loops that are available to link" : "Follow the reference's BPM and beat timing"}
+      onClick={() => { if (reference) onLink(reference.id); }}>Link Sync</button>}
+    {reference && !matched && <span className="tempo-help">Match playback BPM to use Align Beats.</span>}
+  </div>;
+}
+
+export default function TempoControls({ id, tempo, masterBpm, loop, playing, rate, regionSeconds, references, pairs, linked, onAlign, onLink, onUnlink, onChange }: {
+  id: string;
   tempo?: SampleTempo;
   masterBpm: number;
   loop: boolean;
+  playing: boolean;
   rate: number;
+  regionSeconds: number;
+  references: readonly BeatReference[];
+  pairs: ReadonlySet<string>;
+  linked?: { label: string; running: boolean };
+  onAlign: (referenceId: string) => void;
+  onLink: (referenceId: string) => void;
+  onUnlink: () => void;
   onChange: (tempo: SampleTempo | undefined) => void;
 }) {
   const lastTap = useRef<number | null>(null);
   const intervals = useRef<number[]>([]);
   const follows = loop && tempo?.sync === "repitch";
   const effective = tempo ? (follows ? masterBpm : tempo.originalBpm * rate) : undefined;
-  const format = (bpm: number) => Number(bpm.toFixed(2));
 
   function updateBpm(bpm: number | undefined) {
     onChange(bpm === undefined ? undefined : { sync: "off", quantize: "none", ...tempo, originalBpm: bpm });
@@ -59,18 +169,18 @@ export default function TempoControls({ tempo, masterBpm, loop, rate, onChange }
     }
     intervals.current = [...intervals.current.slice(-3), interval];
     const average = intervals.current.reduce((sum, value) => sum + value, 0) / intervals.current.length;
-    updateBpm(format(60_000 / average));
+    updateBpm(formatBpm(60_000 / average));
   }
 
   return (
     <details className="sample-tempo nodrag nopan nowheel">
       <summary>{tempo && effective !== undefined ? (
-        <><span>Original {format(tempo.originalBpm)} BPM</span><span>{follows ? "Repitch" : "Sync off"}</span><span>Effective {format(effective)} BPM</span></>
+        <><span>Original {formatBpm(tempo.originalBpm)} BPM</span><span>{linked ? "Linked" : follows ? "Repitch" : "Sync off"}</span><span>Effective {formatBpm(effective)} BPM</span></>
       ) : "Tempo"}</summary>
       <div className="tempo-options">
         <label>Original BPM <BpmInput label="Original BPM" value={tempo?.originalBpm} onChange={updateBpm} optional /></label>
         <button type="button" className="card-action" onClick={tap}>Tap</button>
-        <label>Sync <select aria-label="Tempo sync" value={tempo?.sync ?? "off"} disabled={!tempo || !loop}
+        {!linked && <><label>Sync <select aria-label="Tempo sync" value={tempo?.sync ?? "off"} disabled={!tempo || !loop}
           onChange={(event) => { if (tempo) onChange({ ...tempo, sync: event.target.value === "repitch" ? "repitch" : "off" }); }}>
           <option value="off">Off</option>
           <option value="repitch">Repitch</option>
@@ -80,8 +190,14 @@ export default function TempoControls({ tempo, masterBpm, loop, rate, onChange }
           <option value="none">Now</option>
           <option value="beat">Beat</option>
           <option value="bar">Bar</option>
-        </select></label>
+        </select></label></>}
       </div>
+      {loop && <RegionBpmControl seconds={regionSeconds} onApply={updateBpm} />}
+      {linked ? <div className="tempo-options beat-alignment">
+        <span className="linked-reference" title={linked.label}>{linked.running ? "Linked to" : "Waiting for"} {linked.label}</span>
+        <button type="button" className="card-action" onClick={onUnlink}>Unlink</button>
+      </div> : loop && playing && effective !== undefined && <AlignBeatsControl id={id} bpm={effective} references={references}
+        pairs={pairs} canFollow={tempo?.sync === "off"} onAlign={onAlign} onLink={onLink} />}
     </details>
   );
 }

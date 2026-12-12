@@ -42,6 +42,13 @@ A good design check is whether a player can lay down a rhythm, bring in a second
 
 The canvas is not a timeline and is not itself the instrument. Musical sound is produced by the sound things and their connected processing/modulation components; the canvas is the spatial environment that holds and organizes them.
 
+### Future collapsible workspace panels
+
+Small **Files** and **Settings** buttons in the toolbar open panels from the left and right edges, respectively. Each panel opens independently and takes zero canvas width when closed.
+
+- **Files (left)** is a sample browser inspired by Renoise and F-2. Choose a folder and browse it in a readable list with a visible path and easy access to parent folders. Drag an audio file from the folder onto the canvas to create a sound card. Drag a selected waveform region from a card into the open folder to save it as a new audio file.
+- **Settings (right)** holds theme controls and device setup. Choose a MIDI controller and test it with visible input feedback. Choose a microphone or audio input and check its signal with a level meter.
+
 ## 3. Sound Things
 
 A sound thing is a playable sound object with its own configuration and behavior. It is created by dragging an audio file from a folder or file manager onto the canvas. The file can be dragged in from outside the visible application/canvas; dropping it creates a sound thing on the canvas.

@@ -2,7 +2,7 @@
 
 A playable multilooper built around a spatial canvas of independently playable sound things.
 
-**Current state** — prototype candidate 0.29.0 has playable piano keys on instrument cards, waveform highlights during playback, and consistent card controls.
+**Current state** — prototype candidate 0.34.0 calculates a loop's Original BPM from the selected region and its beat count.
 
 ## Run locally
 
@@ -65,11 +65,21 @@ SoundThing reconnects MIDI automatically when the browser has saved permission f
 
 Repitch changes the loop's speed and pitch together. The card shows its original tempo, sync state and effective tempo.
 
+If you know how many beats a loop contains, select the region and enter its **Region length** under **Tempo**. Choose **Beats** or **Bars (4/4)**, then press **Set BPM** with the calculated value shown on the button. A four-beat selection lasting 2.4 seconds sets **Original BPM** to 100. Applying the value behaves like editing Original BPM directly.
+
+To set one loop's speed manually, give it an **Original BPM** and leave **Sync** set to **Off**. Use the card's **BPM** knob or type an exact playback BPM. The knob applies on release and the field applies when you press Enter or leave it. Changing a running loop's BPM keeps its position and changes its pitch along with its speed.
+
+Turn **Beat Offset** up to move a loop later or down to move it earlier by up to half a beat. Hold **Ctrl** while dragging for finer adjustments. The offset applies on release and leaves the playback BPM in place. Double-click the knob or press **0** while it is focused to reset it. Beat Offset works on independent and master-synced loops with an Original BPM and saves with the card.
+
+To align two playing loops at the same BPM, open **Tempo** on the loop you want to move. Choose the other loop under **Beat reference** and press **Align Beats**. SoundThing uses the start of each trimmed region as its first beat and updates the target's **Beat Offset** in one step. The adjustment saves with the card, and the reference stays independent. Use loops trimmed to whole beats to keep their beats aligned across repeats.
+
+For an ongoing link, set **Sync** to **Off** on the follower and start both loops. Open its **Tempo** controls, choose a **Beat reference**, and press **Link Sync**. The follower takes the reference's BPM and tracks changes to its beat timing. It keeps playing at the last BPM while the reference is paused, then realigns when the reference resumes. **Unlink** keeps the follower at its current BPM. Each card can belong to one pair, and projects save the link. Trim both loops to whole beats for consistent repeats.
+
 ## Turn a loop into drum pads
 
 1. Select a region on a sample card and choose **Create drum rack**. SoundThing places detected hits on pads in a new card.
 2. Set the bank count with **Banks** and switch between groups of 16 pads. Slicing opens more banks when needed. Racks support six banks. Select or arm the rack for keyboard or MIDI playback. The first 92 pads use MIDI notes 36–127, and pads 93–96 use MIDI notes 32–35.
-3. Click inside a slice to select its full range. Drag its flag at the top to move the boundary, including the first flag. Double-click the waveform to add a marker. Open **Slices & pads** for beat and equal slicing, pad volume and **Mute group**. Pads in the same mute group stop each other, useful for an open and closed hi-hat.
+3. Click inside a slice to select its full range. Drag its flag at the top to move the boundary, including the first flag. Double-click the waveform to add a marker. If the last bank is full, adding a slice opens space in another bank. Open **Slices & pads** for beat and equal slicing, pad volume and **Mute group**. Pads in the same mute group stop each other, useful for an open and closed hi-hat.
 4. Set the rack's **Default** to **Trigger** for full-slice playback or **Gate** to release when you lift the key or pad. Open **Pad sound** to override that mode for one pad and edit its fades, pitch and ADSR. Drop an audio file or a selected waveform region onto any pad to load or replace its sound.
 4. Drop an audio file or a card’s **Drag audio** handle onto a pad. **Clear sound** removes the dropped audio and restores the underlying slice if there is one.
 

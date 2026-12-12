@@ -22,12 +22,14 @@ import {
   describeAudio,
   disposeAudioEngine,
   getDecodedAudio,
+  getFreeLoopPlaybackRate,
   getSoundThingPlayhead,
   hasAudioInUse,
   normalizePlaybackSettings,
   pauseSoundThing,
   playSoundThing,
   prepareAudioSource,
+  readBeatAlignment,
   readInstrumentPlaying,
   releaseAudioSources,
   resumeAudioEngine,
@@ -37,13 +39,15 @@ import {
   stopSoundThing,
   subscribeToNoteActivity,
   swapLoopAudio,
+  synchronizeLinkedLoop,
   triggerDrumPad,
+  updateSoundThingBeatOffset,
   updateSoundThingSettings,
   type PlaybackSettings,
   type PreparedAudioSource,
 } from "./audio/engine";
 import { largeAudioSize } from "./audio/importSize";
-import { normalizeSampleFades, type SampleFades } from "./audio/playback";
+import { maxPlaybackRate, minPlaybackRate, normalizeSampleFades, type SampleFades } from "./audio/playback";
 import { prepareLoopBuffer } from "./audio/loopBuffer";
 import { maxOverdubs, renderOverdub, type OverdubSource, type OverdubVersion } from "./audio/overdub";
 import { allLoopMidiActions, loopMidiActions, midiTriggerKey, recordMidiActions, type LoopMidiAction, type LoopMidiBindings, type MidiTrigger } from "./audio/loopMidi";
@@ -58,7 +62,7 @@ import { createSilence, encodeWave, generateWave, joinWithSilence, maxParts, reb
   renderSilencedAudio, splitSequenceForSilence, type AudioEdit, type AudioRegion, type WaveShape } from "./audio/sampleEditing";
 import { useInstrumentPlayer } from "./audio/useInstrumentPlayer";
 import { useMidiInput } from "./audio/useMidiInput";
-import { defaultBpm, type SampleTempo } from "./audio/tempo";
+import { defaultBpm, playbackBpmsMatch, type SampleTempo } from "./audio/tempo";
 import InstrumentControls from "./components/InstrumentControls";
 import DrumRack from "./components/DrumRack";
 import EmptySound from "./components/EmptySound";
@@ -74,7 +78,7 @@ import MasterMeter from "./components/MasterMeter";
 import RecordingControl from "./components/RecordingControl";
 import SilenceControls from "./components/SilenceControls";
 import { cardAudioType, carriesAudio, dragCardAudio, readDraggedPad } from "./components/audioDrop";
-import TempoControls, { BpmInput } from "./components/TempoControls";
+import TempoControls, { BeatOffsetControl, BpmInput, PlaybackTempoControl, type BeatReference } from "./components/TempoControls";
 import SamplerWaveform from "./components/SamplerWaveform";
 import StorageStatus from "./components/StorageStatus";
 import {
@@ -148,10 +152,67 @@ const playbackFields = ["playbackRate", "volumeDb", "loop", "sampleStart", "samp
 function changedPlayback(current: PlaybackSettings, next: PlaybackSettings): Partial<PlaybackSettings> {
   return Object.fromEntries(playbackFields.filter((key) => current[key] !== next[key]).map((key) => [key, next[key]]));
 }
+
+function sameTempoClock(previous?: SampleTempo, next?: SampleTempo) {
+  return previous?.originalBpm === next?.originalBpm && previous?.sync === next?.sync
+    && previous?.quantize === next?.quantize && previous?.phaseBeat === next?.phaseBeat;
+}
+
+function sampleLoopTempo(data?: SoundThingData): SampleTempo | undefined {
+  if (data?.sourceId && data.loop && !data.instrument && !data.rack) return data.tempo;
+}
+
+function runningLoopTempo(data?: SoundThingData): SampleTempo | undefined {
+  return data?.playing ? sampleLoopTempo(data) : undefined;
+}
+
+function loopPlaybackBpm(data: SoundThingData, tempo: SampleTempo, masterBpm: number) {
+  return tempo.sync === "repitch" ? masterBpm : tempo.originalBpm * data.playbackRate;
+}
+
+function changedLoopTiming(previous: SoundThingData | undefined, next: SoundThingData) {
+  return !previous?.playing || previous.sourceId !== next.sourceId || previous.sampleStart !== next.sampleStart
+    || previous.sampleEnd !== next.sampleEnd || previous.playbackRate !== next.playbackRate
+    || !sameTempoClock(previous.tempo, next.tempo) || previous.tempo?.offsetBeats !== next.tempo?.offsetBeats;
+}
+
+function reconcileLinkedLoops(previous: SoundThingNode[], next: SoundThingNode[], masterBpm: number, masterChanged: boolean) {
+  const toSync: string[] = [];
+  if (!next.some(({ data }) => data.tempo?.linkReferenceId)) return { nodes: next, toSync };
+
+  const cards = new Map(next.map((node) => [node.id, node.data]));
+  const before = new Map(previous.map((node) => [node.id, node.data]));
+  const paired = new Set<string>();
+  const nodes = next.map((node) => {
+    const { id, data } = node;
+    const referenceId = data.tempo?.linkReferenceId;
+    if (!referenceId || !data.tempo) return node;
+    const { linkReferenceId: _removed, ...independentTempo } = data.tempo;
+    const heldRate = data.playing ? getFreeLoopPlaybackRate(id) ?? data.playbackRate : data.playbackRate;
+    const unlink = () => ({ ...node, data: { ...data, playbackRate: heldRate, tempo: independentTempo } });
+    const reference = cards.get(referenceId);
+    const referenceTempo = sampleLoopTempo(reference);
+    if (!sampleLoopTempo(data) || data.tempo.sync !== "off" || !reference || !referenceTempo || referenceTempo.linkReferenceId
+      || id === referenceId || paired.has(id) || paired.has(referenceId)) return unlink();
+    const playbackRate = reference.playing ? loopPlaybackBpm(reference, referenceTempo, masterBpm) / data.tempo.originalBpm : heldRate;
+    if (playbackRate < minPlaybackRate || playbackRate > maxPlaybackRate) return unlink();
+    paired.add(id);
+    paired.add(referenceId);
+    const old = before.get(id);
+    if (data.playing && reference.playing && (old?.tempo?.linkReferenceId !== referenceId || changedLoopTiming(old, data)
+      || changedLoopTiming(before.get(referenceId), reference) || (masterChanged && referenceTempo.sync === "repitch"))) toSync.push(id);
+    return playbackRate === data.playbackRate ? node : { ...node, data: { ...data, playbackRate } };
+  });
+  return { nodes, toSync };
+}
 const instrumentRouting = createContext<{ armedId: string | null; receiverId?: string; midiInput: boolean }>({
   armedId: null, midiInput: false,
 });
-const masterTempo = createContext(defaultBpm);
+const tempoPanel = createContext<{ masterBpm: number; references: readonly BeatReference[]; labels: ReadonlyMap<string, string>;
+  pairs: ReadonlySet<string>; align: (targetId: string, referenceId: string) => void;
+  link: (targetId: string, referenceId: string) => void; unlink: (targetId: string) => void }>({
+  masterBpm: defaultBpm, references: [], labels: new Map(), pairs: new Set(), align: () => {}, link: () => {}, unlink: () => {},
+});
 const noFilters: StoredFilter[] = [];
 const routingControls = createContext<{ filters: StoredFilter[]; setOutput: (soundId: string, filterId: string | undefined) => void }>({
   filters: noFilters,
@@ -174,7 +235,7 @@ function SoundThing({ id, data }: NodeProps<SoundThingNode>) {
   const updateNodeInternals = useUpdateNodeInternals();
   const readPlayhead = useCallback(() => getSoundThingPlayhead(id), [id]);
   const { armedId, receiverId, midiInput } = useContext(instrumentRouting);
-  const masterBpm = useContext(masterTempo);
+  const { masterBpm, references, labels, pairs, align, link, unlink } = useContext(tempoPanel);
   const { filters, setOutput } = useContext(routingControls);
   const { status: capture } = useContext(loopCaptureContext);
   const { instrument, rack } = data;
@@ -190,7 +251,10 @@ function SoundThing({ id, data }: NodeProps<SoundThingNode>) {
     updateNodeInternals(id);
   }, [id, hasAudioOutput, updateNodeInternals]);
   const takesDrop = !rack && !instrument;
-  const followsTempo = data.loop && data.tempo?.sync === "repitch";
+  const loopTempo = data.loop ? data.tempo : undefined;
+  const referenceId = loopTempo?.linkReferenceId;
+  const followsTempo = loopTempo?.sync === "repitch";
+  const manualLoopTempo = followsTempo ? undefined : loopTempo;
   const updateRegion = (region: { sampleStart: number; sampleEnd: number }) => {
     data.onSettingsChange(id, region);
   };
@@ -275,12 +339,12 @@ function SoundThing({ id, data }: NodeProps<SoundThingNode>) {
         </div>
 
         <div className="sample-trim has-fades" role="group" aria-label="Selection boundaries">
-          <CardKnob id={`start-${id}`} label="Start" min={0} max={data.duration} step={0.01} value={data.sampleStart}
+          <CardKnob id={`start-${id}`} label="Start" min={0} max={data.duration} step={0.01} value={data.sampleStart} exactValue
             display={formatSampleTime(data.sampleStart)} valueText={`${data.sampleStart.toFixed(2)} seconds`}
             onChange={(start) => updateRegion({
               sampleStart: Math.min(start, data.sampleEnd - Math.min(0.01, data.duration)), sampleEnd: data.sampleEnd,
             })} />
-          <CardKnob id={`end-${id}`} label="End" min={0} max={data.duration} step={0.01} value={data.sampleEnd}
+          <CardKnob id={`end-${id}`} label="End" min={0} max={data.duration} step={0.01} value={data.sampleEnd} exactValue
             display={formatSampleTime(data.sampleEnd)} valueText={`${data.sampleEnd.toFixed(2)} seconds`}
             onChange={(end) => updateRegion({
               sampleStart: data.sampleStart, sampleEnd: Math.max(end, data.sampleStart + Math.min(0.01, data.duration)),
@@ -315,7 +379,10 @@ function SoundThing({ id, data }: NodeProps<SoundThingNode>) {
         </>
       )}
       {!empty && !instrument && !rack && <div className="card-performance">
-        {!followsTempo && <div className="setting-row nodrag nopan nowheel card-rate">
+        {referenceId && loopTempo ? <output className="linked-playback-bpm" aria-label="Linked playback BPM">
+          {Number((loopTempo.originalBpm * data.playbackRate).toFixed(2))} BPM
+        </output> : manualLoopTempo ? <PlaybackTempoControl originalBpm={manualLoopTempo.originalBpm} rate={data.playbackRate}
+          onRateChange={(playbackRate) => data.onSettingsChange(id, { playbackRate })} /> : !followsTempo && <div className="setting-row nodrag nopan nowheel card-rate">
             <label htmlFor={`rate-${id}`}>Rate</label>
             <input
               id={`rate-${id}`}
@@ -328,6 +395,8 @@ function SoundThing({ id, data }: NodeProps<SoundThingNode>) {
             />
             <output>{data.playbackRate.toFixed(2)}×</output>
           </div>}
+        {loopTempo && <BeatOffsetControl value={loopTempo.offsetBeats ?? 0}
+          onChange={(offsetBeats) => data.onTempoChange(id, { ...loopTempo, offsetBeats: offsetBeats || undefined })} />}
         {level}
       </div>}
       {!empty && (!rack || filters.length > 0) && <div className="card-utilities">
@@ -348,7 +417,10 @@ function SoundThing({ id, data }: NodeProps<SoundThingNode>) {
       </div>}
       </div>}
       {!empty && !rack && <div className="card-details">
-        {!instrument && <TempoControls tempo={data.tempo} masterBpm={masterBpm} loop={data.loop} rate={data.playbackRate}
+        {!instrument && <TempoControls id={id} tempo={data.tempo} masterBpm={masterBpm} loop={data.loop} playing={data.playing}
+          rate={data.playbackRate} regionSeconds={data.sampleEnd - data.sampleStart} references={references} pairs={pairs}
+          linked={referenceId ? { label: labels.get(referenceId) ?? "Reference loop", running: references.some((ref) => ref.id === referenceId) } : undefined}
+          onAlign={(referenceId) => align(id, referenceId)} onLink={(referenceId) => link(id, referenceId)} onUnlink={() => unlink(id)}
           onChange={(tempo) => data.onTempoChange(id, tempo)} />}
         {!instrument && data.loop && <LoopMidiControl id={id} bindings={data.midiBindings} />}
         <SilenceControls start={data.sampleStart} end={data.sampleEnd} duration={data.duration} parts={data.parts}
@@ -520,17 +592,39 @@ async function renderDraggedFades(part: AudioRegion, fades: SampleFades): Promis
 function Canvas() {
   const [nodes, renderNodes] = useState<SoundThingNode[]>([]);
   const nodesRef = useRef<SoundThingNode[]>([]);
+  const masterBpmRef = useRef(defaultBpm);
+  const lastLinkBpm = useRef(defaultBpm);
+  const linkRetries = useRef(new Map<string, number>());
+  const syncTempoLink = useCallback(function sync(id: string) {
+    window.clearTimeout(linkRetries.current.get(id));
+    linkRetries.current.delete(id);
+    const target = nodesRef.current.find((node) => node.id === id)?.data;
+    const tempo = runningLoopTempo(target);
+    const referenceId = tempo?.linkReferenceId;
+    const referenceTempo = referenceId && runningLoopTempo(nodesRef.current.find((node) => node.id === referenceId)?.data);
+    if (!tempo || !referenceId || !referenceTempo) return;
+    const wait = synchronizeLinkedLoop(id, tempo, referenceId, referenceTempo);
+    if (wait !== undefined) linkRetries.current.set(id, window.setTimeout(() => sync(id), Math.max(10, Math.ceil(wait * 1000))));
+  }, []);
   const setNodes = useCallback((update: SoundThingNode[] | ((current: SoundThingNode[]) => SoundThingNode[])) => {
-    const next = typeof update === "function" ? update(nodesRef.current) : update;
-    nodesRef.current = next;
-    renderNodes(next);
+    const previous = nodesRef.current;
+    const next = typeof update === "function" ? update(previous) : update;
+    const bpm = masterBpmRef.current;
+    const linked = reconcileLinkedLoops(previous, next, bpm, lastLinkBpm.current !== bpm);
+    lastLinkBpm.current = bpm;
+    nodesRef.current = linked.nodes;
+    renderNodes(linked.nodes);
+    for (const id of linked.toSync) syncTempoLink(id);
+  }, [syncTempoLink]);
+  useEffect(() => {
+    const retries = linkRetries.current;
+    return () => { for (const timer of retries.values()) window.clearTimeout(timer); retries.clear(); };
   }, []);
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState<string | null>("Restoring workspace…");
   const [hasPreviousWorkspace, setHasPreviousWorkspace] = useState(false);
   const [armedId, setArmedId] = useState<string | null>(null);
   const [masterBpm, setMasterBpm] = useState(defaultBpm);
-  const masterBpmRef = useRef(defaultBpm);
   const [history] = useState(() => new EditHistory<CanvasEdit>());
   const rangeGesture = useRef<{ pointer: number; key: symbol } | null>(null);
   const cardGesture = useRef<symbol | undefined>(undefined);
@@ -808,13 +902,85 @@ function Canvas() {
   }, [cancelMidiLearning, cancelOverdub, editNodes]);
 
   const updateTempo = useCallback((id: string, tempo: SampleTempo | undefined) => {
-    const previous = nodesRef.current.find((node) => node.id === id)?.data.tempo;
-    if (previous?.originalBpm === tempo?.originalBpm && previous?.sync === tempo?.sync && previous?.quantize === tempo?.quantize && previous?.phaseBeat === tempo?.phaseBeat) return;
+    const current = nodesRef.current.find((node) => node.id === id)?.data;
+    if (!current) return;
+    const offsetOnly = sameTempoClock(current.tempo, tempo);
+    const difference = (tempo?.offsetBeats ?? 0) - (current.tempo?.offsetBeats ?? 0);
+    const changedLink = current.tempo?.linkReferenceId !== tempo?.linkReferenceId;
+    if (offsetOnly && !difference && !changedLink) return;
     cancelOverdub(id);
-    stopSoundThing(id);
+    if (offsetOnly && tempo && !changedLink) updateSoundThingBeatOffset(id, current, tempo, difference);
+    if (!offsetOnly) stopSoundThing(id);
+    const playbackRate = changedLink && !tempo?.linkReferenceId ? getFreeLoopPlaybackRate(id) ?? current.playbackRate : current.playbackRate;
     editNodes((current) => current.map((node) => node.id === id
-      ? { ...node, data: { ...node.data, tempo, playing: false, paused: false } } : node));
+      ? { ...node, data: { ...node.data, tempo, playbackRate, ...(!offsetOnly && { playing: false, paused: false }) } } : node));
   }, [cancelOverdub, editNodes]);
+
+  const alignBeats = useCallback((targetId: string, referenceId: string) => {
+    if (operationInProgress.current || targetId === referenceId) return;
+    const target = nodesRef.current.find((node) => node.id === targetId)?.data;
+    const reference = nodesRef.current.find((node) => node.id === referenceId)?.data;
+    const targetTempo = target && runningLoopTempo(target);
+    const referenceTempo = reference && runningLoopTempo(reference);
+    if (!target || !reference || !targetTempo || !referenceTempo) {
+      setMessage("Start both loops to align their beats.");
+      return;
+    }
+    const bpm = masterBpmRef.current;
+    if (!playbackBpmsMatch(loopPlaybackBpm(target, targetTempo, bpm), loopPlaybackBpm(reference, referenceTempo, bpm))) {
+      setMessage("Match playback BPM first.");
+      return;
+    }
+    const offset = readBeatAlignment(targetId, targetTempo, referenceId, referenceTempo);
+    if (offset === undefined) {
+      setMessage("Wait for both loops to start, then align their beats.");
+      return;
+    }
+    updateTempo(targetId, { ...targetTempo, offsetBeats: offset || undefined });
+    setMessage("");
+  }, [updateTempo]);
+
+  const linkTempo = useCallback((targetId: string, referenceId: string) => {
+    if (operationInProgress.current || targetId === referenceId) return;
+    const current = nodesRef.current;
+    const target = current.find((node) => node.id === targetId)?.data;
+    const reference = current.find((node) => node.id === referenceId)?.data;
+    const tempo = runningLoopTempo(target);
+    const referenceTempo = runningLoopTempo(reference);
+    if (!tempo || !referenceTempo || !reference || tempo.sync !== "off" || tempo.linkReferenceId || referenceTempo.linkReferenceId
+      || current.some(({ data }) => data.tempo?.linkReferenceId === targetId || data.tempo?.linkReferenceId === referenceId)) return;
+    const rate = loopPlaybackBpm(reference, referenceTempo, masterBpmRef.current) / tempo.originalBpm;
+    if (rate < minPlaybackRate || rate > maxPlaybackRate) {
+      setMessage("The reference BPM is outside this loop's speed range.");
+      return;
+    }
+    updateTempo(targetId, { ...tempo, linkReferenceId: referenceId, offsetBeats: undefined });
+    setMessage("");
+  }, [updateTempo]);
+
+  const unlinkTempo = useCallback((id: string) => {
+    const tempo = nodesRef.current.find((node) => node.id === id)?.data.tempo;
+    if (tempo?.linkReferenceId) updateTempo(id, { ...tempo, linkReferenceId: undefined });
+  }, [updateTempo]);
+
+  const tempoPanelValue = useMemo(() => {
+    const playingBpms = new Map<string, number>();
+    const pairs = new Set<string>();
+    for (const { id, data } of nodes) {
+      const tempo = runningLoopTempo(data);
+      if (tempo) playingBpms.set(id, loopPlaybackBpm(data, tempo, masterBpm));
+      if (data.tempo?.linkReferenceId) {
+        pairs.add(id);
+        pairs.add(data.tempo.linkReferenceId);
+      }
+    }
+    const references = overdubInputs.flatMap((input) => {
+      const bpm = playingBpms.get(input.id);
+      return bpm === undefined ? [] : [{ ...input, bpm }];
+    });
+    const labels = new Map(overdubInputs.map(({ id, label }) => [id, label]));
+    return { masterBpm, references, pairs, labels, align: alignBeats, link: linkTempo, unlink: unlinkTempo };
+  }, [alignBeats, linkTempo, masterBpm, nodes, overdubInputs, unlinkTempo]);
 
   const undoOverdub = useCallback((id: string) => {
     if (operationInProgress.current || captureActive.current) return;
@@ -977,7 +1143,7 @@ function Canvas() {
     const restored = entry.nodes.map((node) => {
       const old = present.get(node.id);
       const oldData = old?.data;
-      const sameAudio = oldData?.sourceId === node.data.sourceId && oldData?.tempo === node.data.tempo;
+      const sameAudio = oldData?.sourceId === node.data.sourceId && sameTempoClock(oldData?.tempo, node.data.tempo);
       if (oldData && oldData.rack && (!sameAudio || oldData.rack !== node.data.rack || oldData.volumeDb !== node.data.volumeDb)) {
         stopDrumRack(node.id);
       }
@@ -988,6 +1154,11 @@ function Canvas() {
       if (sameAudio && oldData) {
         const changed = changedPlayback(oldData, node.data);
         if (Object.keys(changed).length) updateSoundThingSettings(node.id, changed);
+        const difference = (node.data.tempo?.offsetBeats ?? 0) - (oldData.tempo?.offsetBeats ?? 0);
+        if (node.data.tempo && difference) {
+          cancelOverdub(node.id);
+          updateSoundThingBeatOffset(node.id, node.data, node.data.tempo, difference);
+        }
       } else if (oldData && !swapped && !(sameLoop && oldData.paused)) {
         stopSoundThing(node.id);
       }
@@ -1004,7 +1175,7 @@ function Canvas() {
     }
     setNodes(restored);
     refreshHistoryControls();
-  }, [cancelLayout, cancelMidiLearning, captureActive, history, refreshHistoryControls, setNodes]);
+  }, [cancelLayout, cancelMidiLearning, cancelOverdub, captureActive, history, refreshHistoryControls, setNodes]);
 
   useEffect(() => {
     function endRange(event: PointerEvent) {
@@ -1668,7 +1839,7 @@ function Canvas() {
       <header className="topbar">
         <div className="brand">
           <span className="brand-symbol">s</span>
-          <div><strong>soundThing</strong><small>playable canvas · prototype 0.29.0</small></div>
+          <div><strong>soundThing</strong><small>playable canvas · prototype 0.34.0</small></div>
         </div>
         <div className="toolbar">
           <label className="master-tempo">BPM <BpmInput label="Master BPM" value={masterBpm} disabled={busy !== null || Boolean(loopCapture.status?.fixed)} onChange={(bpm) => {
@@ -1677,6 +1848,7 @@ function Canvas() {
             masterBpmRef.current = bpm;
             setMasterBpm(bpm);
             setMasterTempo(bpm);
+            setNodes(nodesRef.current);
           }} /></label>
           <button className="toolbar-button" disabled={busy !== null || capturing} onClick={() => projectInput.current?.click()}>Open project</button>
           {hasPreviousWorkspace && (
@@ -1748,7 +1920,7 @@ function Canvas() {
       </header>
 
       <section className="canvas-wrap" onDrop={onDrop} onDragOver={onDragOver}>
-        <masterTempo.Provider value={masterBpm}>
+        <tempoPanel.Provider value={tempoPanelValue}>
           <instrumentRouting.Provider value={{ armedId: armed?.id ?? null, receiverId, midiInput: Boolean(midi.input) }}>
             <routingControls.Provider value={routingValue}>
             <loopCaptureContext.Provider value={captureValue}>
@@ -1791,7 +1963,7 @@ function Canvas() {
             </loopCaptureContext.Provider>
             </routingControls.Provider>
           </instrumentRouting.Provider>
-        </masterTempo.Provider>
+        </tempoPanel.Provider>
         {nodes.length === 0 && (
           <div className="empty-state">
             <div className="empty-icon">↳</div>

@@ -1,12 +1,37 @@
 export const defaultBpm = 120;
 export const minBpm = 20;
 export const maxBpm = 400;
+export const maxBeatOffset = 0.5;
+const beatsPerBar = 4;
 
 export type Quantize = "none" | "beat" | "bar";
-export type SampleTempo = { originalBpm: number; sync: "off" | "repitch"; quantize: Quantize; phaseBeat?: number };
+export type LoopLengthUnit = "beats" | "bars";
+export type SampleTempo = { originalBpm: number; sync: "off" | "repitch"; quantize: Quantize; phaseBeat?: number; offsetBeats?: number; linkReferenceId?: string };
 
 export function isBpm(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value >= minBpm && value <= maxBpm;
+}
+
+export function bpmFromLoopLength(seconds: number, count: number, unit: LoopLengthUnit): number | undefined {
+  if (!Number.isFinite(seconds) || seconds <= 0 || !Number.isSafeInteger(count) || count < 1) return;
+  const beats = unit === "bars" ? count * beatsPerBar : count;
+  const bpm = Number((beats * 60 / seconds).toPrecision(12));
+  return isBpm(bpm) ? bpm : undefined;
+}
+
+export function isBeatOffset(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && Math.abs(value) <= maxBeatOffset;
+}
+
+export function playbackBpmsMatch(first: number, second: number) {
+  return Math.abs(first - second) < 0.005;
+}
+
+export function alignBeatOffset(currentOffset: number, targetBeat: number, referenceBeat: number) {
+  const centered = (beat: number) => beat - Math.floor(beat + maxBeatOffset);
+  const correction = centered(targetBeat - referenceBeat);
+  if (Math.abs(correction) < 0.000001) return currentOffset;
+  return Number(centered(currentOffset + correction).toFixed(6));
 }
 
 export function normalizeSampleTempo(value: Partial<SampleTempo> | undefined): SampleTempo | undefined {
@@ -16,6 +41,8 @@ export function normalizeSampleTempo(value: Partial<SampleTempo> | undefined): S
     sync: value.sync === "repitch" ? "repitch" : "off",
     quantize: value.quantize === "beat" || value.quantize === "bar" ? value.quantize : "none",
     ...(typeof value.phaseBeat === "number" && Number.isFinite(value.phaseBeat) && { phaseBeat: value.phaseBeat }),
+    ...(isBeatOffset(value.offsetBeats) && value.offsetBeats !== 0 && { offsetBeats: value.offsetBeats }),
+    ...(value.sync !== "repitch" && typeof value.linkReferenceId === "string" && value.linkReferenceId && { linkReferenceId: value.linkReferenceId }),
   };
 }
 
@@ -53,7 +80,7 @@ export class TempoClock {
     const time = Math.max(earliest, this.time);
     const beat = this.beatAt(time);
     if (quantize === "none") return { time, beat };
-    const division = quantize === "bar" ? 4 : 1;
+    const division = quantize === "bar" ? beatsPerBar : 1;
     const nextBeat = Math.max(0, Math.ceil((beat - 1e-9) / division) * division);
     return { time: Math.max(time, time + (nextBeat - beat) * 60 / this.bpm), beat: nextBeat };
   }
